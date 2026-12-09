@@ -6,10 +6,10 @@ struct APIResponse: Sendable {
     let body: Data
 }
 
-enum APIError: Error {
+enum APIError: LocalizedError {
     case message(String)
 
-    var message: String {
+    var errorDescription: String? {
         if case .message(let value) = self { return value }
         return "erreur réseau"
     }

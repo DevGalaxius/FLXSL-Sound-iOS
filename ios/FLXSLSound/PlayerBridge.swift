@@ -167,9 +167,11 @@ final class PlayerBridge {
             headers["Referer"] = referer
             headers["Origin"] = "https://ccmixter.org"
         }
+        // La constante Swift n'existe qu'à partir d'iOS 16 ; la clé brute est
+        // acceptée depuis iOS 4.3 et garde la cible à iOS 15.
         let asset = AVURLAsset(
             url: url,
-            options: [AVURLAssetHTTPHeaderFieldsKey: headers]
+            options: ["AVURLAssetHTTPHeaderFieldsKey": headers]
         )
         let newItem = AVPlayerItem(asset: asset)
         newItem.preferredForwardBufferDuration = 4
@@ -285,6 +287,12 @@ final class PlayerBridge {
             let text = String(data: data, encoding: .utf8)
         else { return }
         evaluate("window.__FLX_PLAYER__ && window.__FLX_PLAYER__(\(Self.jsString(text)));")
+
+        if var info = MPNowPlayingInfoCenter.default().nowPlayingInfo {
+            info[MPNowPlayingInfoPropertyPlaybackRate] = player.rate
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = max(0, position)
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        }
 
         if state == "playing" {
             MPNowPlayingInfoCenter.default().playbackState = .playing

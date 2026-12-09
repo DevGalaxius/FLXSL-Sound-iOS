@@ -36,8 +36,7 @@ final class AppSchemeHandler: NSObject, WKURLSchemeHandler {
                     await MainActor.run {
                         guard !self.cancelled.contains(key) else { return }
                         self.running.removeValue(forKey: key)
-                        let message = (error as? APIError)?.message ?? error.localizedDescription
-                        self.fail(urlSchemeTask, message: message, status: 502)
+                        self.fail(urlSchemeTask, message: error.localizedDescription, status: 502)
                     }
                 }
             }
@@ -140,7 +139,7 @@ final class AppSchemeHandler: NSObject, WKURLSchemeHandler {
             httpVersion: "HTTP/1.1",
             headerFields: response.headers
         ) else {
-            task.didFailWithError(APIError(message: "réponse invalide"))
+            task.didFailWithError(APIError.message("réponse invalide"))
             return
         }
         task.didReceive(http)
