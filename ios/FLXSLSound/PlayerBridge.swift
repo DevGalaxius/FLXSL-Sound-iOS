@@ -318,39 +318,50 @@ final class PlayerBridge {
         center.previousTrackCommand.isEnabled = true
         center.changePlaybackPositionCommand.isEnabled = true
 
+        // Les gestionnaires de commandes distantes ne sont pas garantis sur le
+        // thread principal ; AVPlayer et evaluateJavaScript le réclament.
         center.playCommand.addTarget { [weak self] _ in
-            guard let self else { return .commandFailed }
-            self.activateSession()
-            self.player.play()
-            self.publishState()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.activateSession()
+                self.player.play()
+                self.publishState()
+            }
             return .success
         }
         center.pauseCommand.addTarget { [weak self] _ in
-            guard let self else { return .commandFailed }
-            self.player.pause()
-            self.publishState()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.player.pause()
+                self.publishState()
+            }
             return .success
         }
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            guard let self else { return .commandFailed }
-            self.toggle()
+            DispatchQueue.main.async {
+                self?.toggle()
+            }
             return .success
         }
         center.nextTrackCommand.addTarget { [weak self] _ in
-            guard let self else { return .commandFailed }
-            self.evaluate("window.__FLX_REMOTE__ && window.__FLX_REMOTE__('next');")
+            DispatchQueue.main.async {
+                self?.evaluate("window.__FLX_REMOTE__ && window.__FLX_REMOTE__('next');")
+            }
             return .success
         }
         center.previousTrackCommand.addTarget { [weak self] _ in
-            guard let self else { return .commandFailed }
-            self.evaluate("window.__FLX_REMOTE__ && window.__FLX_REMOTE__('prev');")
+            DispatchQueue.main.async {
+                self?.evaluate("window.__FLX_REMOTE__ && window.__FLX_REMOTE__('prev');")
+            }
             return .success
         }
         center.changePlaybackPositionCommand.addTarget { [weak self] event in
-            guard let self, let e = event as? MPChangePlaybackPositionCommandEvent else {
+            guard let e = event as? MPChangePlaybackPositionCommandEvent else {
                 return .commandFailed
             }
-            self.seek(e.positionTime)
+            DispatchQueue.main.async {
+                self?.seek(e.positionTime)
+            }
             return .success
         }
     }

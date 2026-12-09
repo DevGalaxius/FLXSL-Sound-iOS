@@ -186,7 +186,8 @@
     try {
       return await proxyFetchJson(url, 8000, false);
     } catch (e) {
-      ccDownUntil = Date.now() + 15 * 60_000;
+      ccDownUntil = Date.now() + 60 * 60_000;
+      markDown("flxsl.cc.downUntil", ccDownUntil);
       throw e;
     }
   }
@@ -209,6 +210,15 @@
   // pendant quelques minutes au lieu de faire attendre chaque recherche.
   let scDownUntil = 0;
   let ccDownUntil = 0;
+  try {
+    scDownUntil = Number(localStorage.getItem("flxsl.sc.downUntil")) || 0;
+    ccDownUntil = Number(localStorage.getItem("flxsl.cc.downUntil")) || 0;
+  } catch {}
+  function markDown(key, until) {
+    try {
+      localStorage.setItem(key, String(until));
+    } catch {}
+  }
 
   async function proxyFetchJson(target, timeout = 6500, markSc = true) {
     if (markSc && Date.now() < scDownUntil) {
@@ -231,7 +241,10 @@
         last = e;
       }
     }
-    if (markSc) scDownUntil = Date.now() + 15 * 60_000;
+    if (markSc) {
+      scDownUntil = Date.now() + 60 * 60_000;
+      markDown("flxsl.sc.downUntil", scDownUntil);
+    }
     throw last || new Error("relais public indisponible");
   }
 
@@ -1877,7 +1890,7 @@
           .then((j) => (j.collection || []).map(normalizeTrack).filter(playableFull))
           .catch(() => []),
         ytLimit
-          ? withTimeout(ytSearch(q, ytLimit), isNative ? 7000 : 14000, [])
+          ? withTimeout(ytSearch(q, ytLimit), isNative ? 7000 : 11000, [])
           : Promise.resolve([]),
         auLimit
           ? withTimeout(audiusSearch(q, auLimit), isNative ? 6500 : 9000, [])
