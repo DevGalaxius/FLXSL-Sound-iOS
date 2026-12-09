@@ -182,7 +182,13 @@
     if (FLX_NATIVE_APP) {
       return getJson("/api/proxy?url=" + encodeURIComponent(url), timeout);
     }
-    return proxyFetchJson(url, Math.max(timeout, 25000));
+    if (Date.now() < ccDownUntil) throw new Error("ccMixter indisponible dans la PWA");
+    try {
+      return await proxyFetchJson(url, 8000, false);
+    } catch (e) {
+      ccDownUntil = Date.now() + 15 * 60_000;
+      throw e;
+    }
   }
 
   // ------------------------------------------------- SoundCloud (PWA only)
@@ -198,8 +204,16 @@
   ];
   let scProxy = null;
   let scClientIdAt = 0;
+  // Les relais publics refusent ou limitent certains domaines (GitHub Pages
+  // n'est pas enregistré chez Corsfix). Après un échec, on coupe les appels
+  // pendant quelques minutes au lieu de faire attendre chaque recherche.
+  let scDownUntil = 0;
+  let ccDownUntil = 0;
 
-  async function proxyFetchJson(target, timeout = 25000) {
+  async function proxyFetchJson(target, timeout = 6500, markSc = true) {
+    if (markSc && Date.now() < scDownUntil) {
+      throw new Error("relais SoundCloud indisponible");
+    }
     const order = scProxy
       ? [
           ...SC_PROXIES.filter((p) => p.id === scProxy),
@@ -217,6 +231,7 @@
         last = e;
       }
     }
+    if (markSc) scDownUntil = Date.now() + 15 * 60_000;
     throw last || new Error("relais public indisponible");
   }
 
