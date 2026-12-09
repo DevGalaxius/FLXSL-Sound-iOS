@@ -23,6 +23,13 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         configurationForConnecting connectingSceneSession: UISceneSession,
         options: UIScene.ConnectionOptions
     ) -> UISceneConfiguration {
-        UISceneConfiguration(name: "Default Configuration", sessionRole: connectingSceneSession.role)
+        let config = UISceneConfiguration(
+            name: "Default Configuration",
+            sessionRole: connectingSceneSession.role
+        )
+        // La classe est aussi déclarée dans Info.plist ; la fixer ici évite
+        // un écran noir si UIKit ne retrouve pas la configuration nommée.
+        config.delegateClass = SceneDelegate.self
+        return config
     }
 }

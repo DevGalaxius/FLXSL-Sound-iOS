@@ -256,6 +256,7 @@ actor APIService {
         var req = URLRequest(url: url)
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        req.setValue("https://ccmixter.org/", forHTTPHeaderField: "Referer")
         req.timeoutInterval = 30
 
         let (data, response) = try await session.data(for: req)
