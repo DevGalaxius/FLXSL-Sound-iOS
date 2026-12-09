@@ -1,0 +1,6 @@
+name = "flxsl-sound-relay"
+main = "worker.js"
+compatibility_date = "2026-06-01"
+
+[vars]
+FLXSL_VERSION = "1.5.3-ios"

@@ -1,0 +1,11 @@
+# Build local
+ios/Web/
+ios/build/
+ios/FLXSLSound.xcodeproj/
+ios/*.xcworkspace/
+ios/DerivedData/
+*.ipa
+*.xcarchive
+node_modules/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,63 @@
+name: iOS IPA (non signé)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - "pwa/**"
+      - "sync-web.mjs"
+      - ".github/workflows/ios.yml"
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Synchroniser l'interface web
+        run: node sync-web.mjs
+
+      - name: Installer XcodeGen
+        run: brew install xcodegen
+
+      - name: Générer le projet Xcode
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Compiler l'archive (sans signature)
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project FLXSLSound.xcodeproj \
+            -scheme FLXSLSound \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/FLXSLSound.xcarchive \
+            archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Empaqueter l'IPA
+        working-directory: ios
+        run: |
+          mkdir -p build/Payload
+          cp -R build/FLXSLSound.xcarchive/Products/Applications/FLXSLSound.app build/Payload/
+          cd build
+          zip -qry FLXSLSound-unsigned.ipa Payload
+          shasum -a 256 FLXSLSound-unsigned.ipa
+
+      - name: Publier l'artefact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FLXSLSound-unsigned-ipa
+          path: ios/build/FLXSLSound-unsigned.ipa
+          if-no-files-found: error
