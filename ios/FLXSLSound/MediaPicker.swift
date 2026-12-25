@@ -59,7 +59,7 @@ final class MediaPicker: NSObject, PHPickerViewControllerDelegate {
                     DispatchQueue.main.async { self.onCoverError?() }
                     return
                 }
-                DispatchQueue.main.async { self.onCover(json) }
+                DispatchQueue.main.async { self.onCover?(json) }
             }
         case .image:
             loadImage(provider) { [weak self] image in
@@ -84,7 +84,7 @@ final class MediaPicker: NSObject, PHPickerViewControllerDelegate {
                     DispatchQueue.main.async { self.onWallError?() }
                     return
                 }
-                DispatchQueue.main.async { self.onWall(json) }
+                DispatchQueue.main.async { self.onWall?(json) }
             }
         case .video:
             loadVideo(provider) { [weak self] savedName in
@@ -102,7 +102,7 @@ final class MediaPicker: NSObject, PHPickerViewControllerDelegate {
                     DispatchQueue.main.async { self.onWallError?() }
                     return
                 }
-                DispatchQueue.main.async { self.onWall(json) }
+                DispatchQueue.main.async { self.onWall?(json) }
             }
         }
     }

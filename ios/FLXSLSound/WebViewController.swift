@@ -19,8 +19,8 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
         configuration.setURLSchemeHandler(handler, forURLScheme: "flx")
-        configuration.preferences.allowsInlineMediaPlayback = true
-        configuration.preferences.mediaTypesRequiringUserActionForPlayback = []
+        configuration.allowsInlineMediaPlayback = true
+        configuration.mediaTypesRequiringUserActionForPlayback = []
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         configuration.userContentController.add(bridge, name: "flx")
         configuration.userContentController.addUserScript(
