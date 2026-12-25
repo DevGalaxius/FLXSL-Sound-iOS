@@ -238,47 +238,51 @@ export default {
     }
 
     const url = new URL(request.url);
-    if (url.pathname === "/" || url.pathname === "/health") {
+    // La PWA appelle /api/... (apiUrl ajoute la base du relais) ; on accepte
+    // aussi les routes nues /sc, /resolve, /proxy, /cc/audio, /yt/... .
+    let pathname = url.pathname;
+    if (pathname === "/api" || pathname.startsWith("/api/")) pathname = pathname.slice(4) || "/";
+    if (pathname === "/" || pathname === "/health") {
       return json({
         ok: true,
         app: "FLXSL Sound",
         service: "relais iOS",
-        version: "1.5.3-ios",
+        version: "1.5.4-ios",
         routes: ["/sc", "/resolve", "/proxy", "/cc/audio", "/yt/search", "/yt/resolve"],
       });
     }
 
     try {
-      if (url.pathname === "/sc") {
+      if (pathname === "/sc") {
         const path = url.searchParams.get("path") || "";
         const params = {};
         for (const [k, v] of url.searchParams) if (k !== "path") params[k] = v;
         return json(await scApi(path, params));
       }
 
-      if (url.pathname === "/resolve") {
+      if (pathname === "/resolve") {
         const id = Number(url.searchParams.get("id"));
         if (!id) return fail("id manquant", 400);
         return json(await scResolve(id));
       }
 
-      if (url.pathname === "/proxy") {
+      if (pathname === "/proxy") {
         const target = url.searchParams.get("url") || "";
         return await proxyJson(target);
       }
 
-      if (url.pathname === "/cc/audio") {
+      if (pathname === "/cc/audio") {
         return await ccAudio(request, url.searchParams.get("url") || "");
       }
 
-      if (url.pathname === "/yt/search") {
+      if (pathname === "/yt/search") {
         const q = String(url.searchParams.get("q") || "").trim();
         const limit = Math.min(30, Math.max(1, Number(url.searchParams.get("limit")) || 15));
         if (!q) return fail("recherche vide", 400);
         return json({ items: await ytSearch(q, limit) });
       }
 
-      if (url.pathname === "/yt/resolve") {
+      if (pathname === "/yt/resolve") {
         const id = String(url.searchParams.get("id") || "");
         if (!YT_ID.test(id)) return fail("identifiant YouTube invalide", 400);
         return json(await ytResolve(id));

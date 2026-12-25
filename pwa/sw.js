@@ -1,6 +1,6 @@
 // FLXSL Sound iOS — coquille hors ligne. Les données musicales ne sont
 // jamais mises en cache ici : /api et les CDN restent en réseau direct.
-const CACHE = "flxsl-ios-1.5.3";
+const CACHE = "flxsl-ios-1.5.4";
 const SHELL = [
   "./",
   "./index.html",
@@ -13,7 +13,9 @@ const SHELL = [
   "./config.js",
   "./manifest.webmanifest",
   "./vendor/hls.min.js",
-  "./assets/favicon.svg",
+  "./assets/logo-mark.png",
+  "./assets/favicon-32.png",
+  "./assets/favicon.png",
   "./assets/instrument-serif.woff2",
   "./assets/instrument-serif-italic.woff2",
   "./assets/plex-sans-400.woff2",

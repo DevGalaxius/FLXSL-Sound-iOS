@@ -52,7 +52,8 @@ const el = {
 };
 
 const nativeBridge = window.FLX_PLAYER_BRIDGE || window.FlxNative || null;
-// iOS : le lecteur natif AVPlayer prend le relais pour l'audio d'arrière-plan.
+// The WebView has MSE + hls.js, which handles SoundCloud fMP4 HLS. Only fall
+// back to the native player when MSE is unavailable.
 const nativePlayer =
   !!window.FLX_PLAYER_BRIDGE || (!!nativeBridge && !(window.Hls && window.Hls.isSupported()));
 let nativeActive = nativePlayer;
@@ -89,7 +90,7 @@ const defaultState = () => ({
   recent: [],
   searches: [],
   played: [],
-  flow: { active: false, startedAt: 0 },
+  flow: { active: false, startedAt: 0, mood: "mix", seen: [] },
   done: {},
 });
 
@@ -100,46 +101,111 @@ let coverTarget = null;
 
 // ------------------------------------------------------------------ storage
 
-function load() {
+function adoptState(parsed) {
+  if (!parsed || typeof parsed !== "object") return;
+  S = {
+    ...defaultState(),
+    ...parsed,
+    lib: { ...defaultState().lib, ...(parsed.lib || {}) },
+    player: { ...defaultState().player, ...(parsed.player || {}), queue: parsed.player?.queue || [] },
+    flow: { ...defaultState().flow, ...(parsed.flow || {}) },
+    ui: { ...defaultState().ui, ...(parsed.ui || {}), wall: { ...defaultState().ui.wall, ...(parsed.ui?.wall || {}) } },
+  };
+  if (window.__FLX) window.__FLX.S = S;
+}
+
+function readLocalState() {
   try {
     const raw = localStorage.getItem(STORE_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw);
-    S = {
-      ...defaultState(),
-      ...parsed,
-      lib: { ...defaultState().lib, ...(parsed.lib || {}) },
-      player: { ...defaultState().player, ...(parsed.player || {}), queue: parsed.player?.queue || [] },
-      flow: { ...defaultState().flow, ...(parsed.flow || {}) },
-      ui: { ...defaultState().ui, ...(parsed.ui || {}), wall: { ...defaultState().ui.wall, ...(parsed.ui?.wall || {}) } },
-    };
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function load() {
+  try {
+    const parsed = readLocalState();
+    if (parsed) adoptState(parsed);
   } catch (e) {
     console.warn("state", e);
   }
 }
 
+function snapshot() {
+  const { player, dlIds, ...rest } = S;
+  return JSON.stringify({
+    ...rest,
+    player: {
+      ...player,
+      current: player.current,
+    },
+  });
+}
+
+// L'état fait foi côté serveur (fichier state.json). localStorage reste une
+// copie immédiate pour l'Android et pour les fermetures brutales.
+let serverPushTimer = 0;
+function pushServerState(payload) {
+  if (isNative) return; // Android n'a pas de serveur /api local.
+  clearTimeout(serverPushTimer);
+  serverPushTimer = setTimeout(() => {
+    try {
+      fetch("/api/state", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: payload,
+        cache: "no-store",
+      }).catch(() => {});
+    } catch {}
+  }, 500);
+}
+
 function save() {
+  let payload = "";
   try {
-    const { player, dlIds, ...rest } = S;
-    localStorage.setItem(
-      STORE_KEY,
-      JSON.stringify({
-        ...rest,
-        player: {
-          ...player,
-          current: player.current,
-        },
-      })
-    );
+    payload = snapshot();
+    localStorage.setItem(STORE_KEY, payload);
   } catch (e) {
     /* quota video géré à part */
   }
+  if (payload) pushServerState(payload);
 }
 
 let saveTimer = 0;
 function saveSoon() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(save, 220);
+}
+
+async function loadPersisted() {
+  load();
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    if (!r.ok) return false;
+    const j = await r.json();
+    const local = readLocalState();
+    const serverTracks = j.state?.lib?.tracks?.length || 0;
+    const localTracks = local?.lib?.tracks?.length || 0;
+    if (j.state?.lib && serverTracks >= localTracks) {
+      adoptState(j.state);
+      try {
+        localStorage.setItem(STORE_KEY, snapshot());
+      } catch {}
+      return true;
+    }
+    if (local?.lib) {
+      // Migration : bibliothèque locale plus riche que le fichier serveur.
+      adoptState(local);
+      await fetch("/api/state", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(local),
+      }).catch(() => {});
+      return true;
+    }
+  } catch {}
+  return false;
 }
 
 // --------------------------------------------------------------- wall media
@@ -274,6 +340,27 @@ const fmtNum = (n) => {
 
 const artStyle = (url) => (url ? `style="background-image:url('${esc(url)}')"` : "");
 
+// Vignettes de listes : sur Android, images plus petites et chargement
+// différé. Les fonds de héros gardent l'image d'origine via artStyle.
+function artSrc(url, small) {
+  let u = String(url || "");
+  if (!u) return "";
+  if (small && isNative) {
+    u = u
+      .replace("/hqdefault.jpg", "/mqdefault.jpg")
+      .replace("/maxresdefault.jpg", "/mqdefault.jpg")
+      .replace("/sddefault.jpg", "/mqdefault.jpg")
+      .replace("-t500x500.", "-t200x200.")
+      .replace("-t300x300.", "-t200x200.");
+  }
+  return u;
+}
+
+function artImg(url, small = false) {
+  const u = artSrc(url, small);
+  return u ? `<img src="${esc(u)}" loading="lazy" decoding="async" alt="">` : "";
+}
+
 let toastTimer = 0;
 function toast(msg) {
   el.toast.textContent = msg;
@@ -308,6 +395,48 @@ function sameId(a, b) {
   return a !== null && a !== undefined && b !== null && b !== undefined && String(a) === String(b);
 }
 
+// Filtres de listes (favoris, téléchargements) : comparaison accent-insensible,
+// insensible à la casse, sur le titre, l'artiste et le genre déjà rendus.
+function foldText(value) {
+  return String(value ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
+function filterBar(name, placeholder) {
+  return `
+    <div class="filter-bar">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.8 4a6.8 6.8 0 1 1 0 13.6 6.8 6.8 0 0 1 0-13.6zm0 2.1a4.7 4.7 0 1 0 0 9.4 4.7 4.7 0 0 0 0-9.4zM15.9 15l5 5-1.5 1.4-5-5z"/></svg>
+      <input type="search" data-filter="${name}" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}" autocomplete="off" spellcheck="false" autocapitalize="none" enterkeyhint="search">
+      <button type="button" class="filter-clear" data-filter-clear="${name}" aria-label="Effacer la recherche">×</button>
+      <span class="filter-count mono" data-filter-count="${name}"></span>
+    </div>`;
+}
+
+function applyFilter(input) {
+  const name = input.dataset.filter;
+  const query = foldText(input.value.trim());
+  const rows = el.view.querySelectorAll(`[data-filter-item="${name}"]`);
+  let shown = 0;
+  rows.forEach((row) => {
+    const hay = row.dataset.filterText || row.textContent || "";
+    const hit = !query || foldText(hay).includes(query);
+    row.classList.toggle("is-hidden", !hit);
+    if (hit) shown++;
+    const num = row.querySelector(".track-num");
+    if (!num || row.classList.contains("on")) return;
+    if (!row.dataset.num) row.dataset.num = num.textContent.trim();
+    num.textContent = hit && query ? String(shown).padStart(2, "0") : String(row.dataset.num || "").padStart(2, "0");
+  });
+  const bar = input.closest(".filter-bar");
+  if (bar) bar.classList.toggle("has-value", !!query);
+  const count = el.view.querySelector(`[data-filter-count="${name}"]`);
+  if (count) count.textContent = query ? `${shown} / ${rows.length}` : "";
+  const empty = el.view.querySelector(`[data-filter-empty="${name}"]`);
+  if (empty) empty.hidden = !query || !rows.length || shown > 0;
+}
+
 const SOURCE_LABELS = { soundcloud: "SoundCloud", youtube: "YouTube", audius: "Audius", archive: "Archive", jamendo: "Jamendo", openverse: "Openverse", wikimedia: "Wikimedia", ccmixter: "ccMixter", fma: "FMA", hearthis: "HearThis", radio: "Radio", somafm: "SomaFM", radiofrance: "Radio France", nts: "NTS", radioparadise: "Radio Paradise", radioswiss: "Radio Swiss", kexp: "KEXP" };
 
 // Les listes de lecture sont stockées une seule fois par rendu. Avant, chaque
@@ -328,16 +457,19 @@ function registerTrackCtx(list) {
   return key;
 }
 
-function trackRow(t, i, ctx) {
+function trackRow(t, i, ctx, opts = {}) {
   const playing = S.player.current && sameId(S.player.current.id, t.id);
   const label = SOURCE_LABELS[t.source];
   const source = label || t.genre || "—";
   const ctxKey = registerTrackCtx(ctx);
+  const filterAttr = opts.filter
+    ? ` data-filter-item="${esc(opts.filter)}" data-filter-text="${esc([t.title, t.artist, source].filter(Boolean).join(" "))}"`
+    : "";
   return `
-    <div class="track ${playing ? "on" : ""}" data-track="${t.id}"${ctxKey ? ` data-ctx-key="${ctxKey}"` : ""}>
+    <div class="track ${playing ? "on" : ""}" data-track="${t.id}" data-num="${i + 1}"${filterAttr}${ctxKey ? ` data-ctx-key="${ctxKey}"` : ""}>
       <div class="track-num">${playing ? "▶" : String(i + 1).padStart(2, "0")}</div>
       <div class="track-main">
-        <div class="track-art" ${artStyle(t.artwork)}></div>
+        <div class="track-art">${artImg(t.artwork, true)}</div>
         <div class="track-txt">
           <div class="track-title">${esc(t.title)}</div>
           <div class="track-artist"><span class="track-artist-name">${esc(t.artist)}</span>${label ? `<span class="src-tag">${label}</span>` : ""}</div>
@@ -360,7 +492,7 @@ function trackRow(t, i, ctx) {
 function trackCard(t) {
   return `
     <article class="card" data-track="${t.id}" data-ctx='[]'>
-      <div class="card-art" ${artStyle(t.artwork)}>
+      <div class="card-art">${artImg(t.artwork, true)}
         <button class="card-play" aria-label="Lire">
           <svg viewBox="0 0 24 24"><path d="M8 5.2 19 12 8 18.8z"/></svg>
         </button>
@@ -373,7 +505,7 @@ function trackCard(t) {
 function artistCard(a) {
   return `
     <article class="card" data-artist="${a.id}">
-      <div class="card-art" ${artStyle(a.artwork)}></div>
+      <div class="card-art">${artImg(a.artwork, true)}</div>
       <div class="card-title">${esc(a.title)}</div>
       <div class="card-sub">Artiste · ${fmtNum(a.followers)} abonnés</div>
     </article>`;
@@ -382,7 +514,7 @@ function artistCard(a) {
 function playlistCard(p) {
   return `
     <article class="card" data-playlist="${p.id}">
-      <div class="card-art" ${artStyle(p.artwork)}>
+      <div class="card-art">${artImg(p.artwork, true)}
         <span class="card-kind">Playlist</span>
       </div>
       <div class="card-title">${esc(p.title)}</div>
@@ -418,10 +550,18 @@ function hasTaste() {
   );
 }
 
+function flowSeenIds() {
+  return new Set((S.flow?.seen || []).map(String));
+}
+
 function recommendationSeeds() {
+  // Les titres envoyés par le Flow ne sont pas des choix : ils ne nourrissent
+  // pas le fil de l'accueil, sinon le Flow se recommanderait lui-même.
+  const flowSeen = flowSeenIds();
+  const manualPlays = (S.played || []).filter((t) => !flowSeen.has(String(t.id)));
   const queries = [];
   for (const q of S.searches || []) queries.push(q);
-  for (const t of S.played || []) {
+  for (const t of manualPlays) {
     if (t.genre) queries.push(t.genre);
   }
   for (const t of S.lib.tracks || []) {
@@ -438,8 +578,8 @@ function recommendationSeeds() {
   }
   return {
     queries: unique.slice(0, 4),
-    artists: [...new Set([...(S.played || []).map((t) => t.artistId), ...(S.lib.tracks || []).map((t) => t.artistId)].filter(Boolean))].slice(0, 2),
-    exclude: [...(S.played || []).map((t) => t.id), ...(S.recent || [])],
+    artists: [...new Set([...manualPlays.map((t) => t.artistId), ...(S.lib.tracks || []).map((t) => t.artistId)].filter(Boolean))].slice(0, 2),
+    exclude: [...manualPlays.map((t) => t.id), ...(S.recent || [])],
   };
 }
 
@@ -452,113 +592,576 @@ function recordSearch(term) {
 }
 
 // ------------------------------------------------------------------ flow mode
-// Le Flow n'est pas une radio aléatoire : il part des recherches, des écoutes
-// et des titres aimés, puis entrelace les rails du fil personnel pour éviter
-// les blocs d'un seul artiste. La file est complétée automatiquement.
+// Le Flow part uniquement des titres aimés. Chaque ambiance (mix, triste,
+// chill, content, focus, love) trie d'abord les likes qui lui ressemblent,
+// puis le fil construit des rails : même artiste, titres voisins, styles
+// proches. La file est complétée automatiquement.
 
-let flowPreviewCache = { at: 0, items: [] };
-let flowLoading = false;
+const FLOW_MOODS = [
+  { id: "mix", label: "Mix", keywords: [] },
+  {
+    id: "triste",
+    label: "Triste",
+    keywords: ["sad", "melancholy", "melancholic", "triste", "mélancolique", "emo", "ballad", "ballade", "piano", "ambient", "slowcore", "doom", "acoustic", "rain"],
+  },
+  {
+    id: "chill",
+    label: "Chill",
+    keywords: ["chill", "lofi", "lo-fi", "downtempo", "ambient", "jazz", "lounge", "chillhop", "trip hop", "trip-hop", "bossa", "soul", "easy listening", "acoustic"],
+  },
+  {
+    id: "content",
+    label: "Content",
+    keywords: ["happy", "upbeat", "feel good", "feelgood", "funk", "disco", "dance", "pop", "sunny", "joy", "groove", "house", "afrobeat", "reggae"],
+  },
+  {
+    id: "focus",
+    label: "Focus",
+    keywords: ["instrumental", "ambient", "study", "focus", "piano", "minimal", "classical", "beats", "electronica", "idm", "soundtrack", "post-rock"],
+  },
+  {
+    id: "love",
+    label: "Love",
+    keywords: ["love", "romantic", "romance", "r&b", "rnb", "soul", "slow jam", "ballad", "ballade", "sensual", "intimate", "lovers rock", "quiet storm"],
+  },
+];
+
+function normText(s) {
+  return String(s || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+}
+
+const FLOW_PROVIDER_GENRES = new Set(["—", ...Object.values(SOURCE_LABELS)].map(normText));
+
+let flowPreviewCache = { at: 0, items: [], mood: "" };
+let flowMorePromise = null;
 let flowStarting = false;
 
-function flowBasis() {
-  const played = [...(S.played || []), ...(S.lib.tracks || [])];
-  const notGenre = new Set(["—", ...Object.values(SOURCE_LABELS)]);
-  const searches = [...new Set((S.searches || []).map((q) => String(q || "").trim()).filter((q) => q.length > 1))].slice(0, 6);
-  const genres = [...new Set(played.map((t) => String(t.genre || "").trim()).filter((g) => g && !notGenre.has(g)))].slice(0, 6);
-  const artists = [...new Set(played.map((t) => String(t.artist || "").trim()).filter((a) => a && a !== "—"))].slice(0, 4);
-  return { searches, genres, artists };
+function flowMood() {
+  const id = S.flow?.mood || "mix";
+  return FLOW_MOODS.find((m) => m.id === id) || FLOW_MOODS[0];
 }
 
-function flowSeeds() {
-  const base = recommendationSeeds();
-  const basis = flowBasis();
-  const queries = [...new Set([...base.queries, ...basis.genres.slice(0, 2), ...basis.artists.slice(0, 2)])].slice(0, 4);
-  const exclude = [...new Set([...(base.exclude || []), ...(S.player.queue || []).map((t) => t.id)])];
-  return { queries, artists: base.artists, exclude };
+function flowLikedTracks() {
+  return (S.lib.tracks || []).filter((t) => t && t.id && !t.live && !corruptTrack(t));
 }
 
-function interleaveFlow(rails) {
-  const lists = (rails || [])
-    .map((r) => (r.items || []).filter((t) => t && t.id))
-    .filter((list) => list.length);
+function isLikedTrack(id) {
+  return flowLikedTracks().some((t) => sameId(t.id, id));
+}
+
+// Le Flow part des titres aimés mais ne les rejoue pas en boucle : cette liste
+// sert de graines (artistes réels) et de secours rare. L'ambiance ordonne les
+// graines, elle ne fabrique aucun résultat externe.
+function flowOrderedLikes() {
+  const mood = flowMood();
+  const liked = flowLikedTracks();
+  if (!mood.keywords.length) return liked.slice();
+  return liked
+    .map((t, i) => ({ t, i, hits: moodHits(t, mood.keywords) }))
+    .sort((a, b) => b.hits - a.hits || a.i - b.i)
+    .map((x) => x.t);
+}
+
+function realGenres(track) {
+  return String(track?.genre || "")
+    .split(/\s*[,/|]\s*/)
+    .map((g) => g.trim())
+    .filter((g) => g && !FLOW_PROVIDER_GENRES.has(normText(g)));
+}
+
+function flowTopGenres(tracks, limit = 6) {
+  const counts = new Map();
+  for (const t of tracks) {
+    for (const g of realGenres(t)) counts.set(g, (counts.get(g) || 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([g]) => g);
+}
+
+function flowTopArtists(tracks, limit = 6) {
+  const counts = new Map();
+  for (const t of tracks) {
+    const name = String(t.artist || "").trim();
+    if (!name || name === "—") continue;
+    const key = normText(name);
+    const row = counts.get(key) || { name, artistId: "", count: 0 };
+    row.count += 1;
+    if (!row.artistId && t.artistId) row.artistId = t.artistId;
+    counts.set(key, row);
+  }
+  return [...counts.values()].sort((a, b) => b.count - a.count).slice(0, limit);
+}
+
+// Écritures que le Flow ne doit jamais rapprocher de la bibliothèque :
+// indien, thaï, birman, khmer, chinois/japonais/coréen, arabe, hébreu, amharique.
+// Le cyrillique reste accepté : plusieurs titres aimés sont russes.
+const FLOW_SCRIPT_BLOCK = /[\u0590-\u06FF\u0900-\u0DFF\u0E00-\u0EFF\u1000-\u109F\u1200-\u137F\u1780-\u17FF\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]/;
+
+function flowSongKey(title, seed) {
+  let s = normText(title)
+    .replace(/\(.*?\)|\[.*?\]/g, " ")
+    .replace(/\b(feat|ft|duet|remix|bootleg|flip|edit|slowed|reverb|sped up|speed up|nightcore|version|prod)\b[\s\S]*$/g, " ")
+    .replace(/[^a-z0-9\u0400-\u04ff]+/g, " ")
+    .trim();
+  const seedKey = flowLooseKey(seed || "");
+  if (seedKey) s = s.split(/\s+/).filter((w) => w && !seedKey.includes(w)).join(" ");
+  return s
+    .split(/\s+/)
+    .filter(Boolean)
+    .sort()
+    .join(" ");
+}
+
+// Deux titres qui partagent presque tous leurs mots sont deux versions du
+// même morceau (original, sped up, duet, réupload). On ne garde que la
+// première pour ne pas remplir la file de doublons.
+function flowSameSong(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const A = new Set(a.split(" "));
+  const B = new Set(b.split(" "));
+  if (A.size < 4 || B.size < 4) return false;
+  let shared = 0;
+  for (const w of A) if (B.has(w)) shared++;
+  return shared >= 4 && shared / Math.max(A.size, B.size) >= 0.7;
+}
+
+function flowScriptBlocked(track) {
+  return FLOW_SCRIPT_BLOCK.test(String(track?.title || "") + " " + String(track?.artist || ""));
+}
+
+// ---------------------------------------------------------------- découverte
+// Le Flow ne cherche JAMAIS « musique triste » ou « chill » : ces requêtes
+// ramènent le catalogue mondial (afro, indien, vietnamien…). À la place, il
+// remonte à l'artiste réel derrière chaque like, puis cherche son catalogue.
+//
+// Pourquoi passer par l'artiste et pas par l'ID du like : beaucoup de titres
+// aimés sont des reposts (« Ziak | audio repost », « Gorillaz soundtracks »).
+// Leur page SoundCloud n'est pas celle de l'artiste. Le nom, lui, se retrouve.
+let flowSimCache = { at: 0, items: [], artists: [], wave: 0 };
+const flowArtistCache = new Map();
+const FLOW_ARTIST_MIN_FOLLOWERS = 2000;
+const FLOW_ARTIST_MIN_TRACKS = 3;
+const FLOW_SEEN_RECENT = 60; // au-delà, un titre peut revenir dans le Flow
+const FLOW_WAVE_ARTISTS = 8; // artistes résolus par vague de découverte
+const FLOW_POOL_MAX = 120; // réserve gardée en mémoire
+
+function flowLooseKey(s) {
+  return normText(s).replace(/[^a-z0-9\u0400-\u04ff]/g, "");
+}
+
+function flowArtistName(s) {
+  return normText(s)
+    .replace(/^[^a-z0-9\u0400-\u04ff]+/, "")
+    .replace(/[^a-z0-9\u0400-\u04ff]+$/, "")
+    .trim();
+}
+
+// « Sia » ne doit pas accepter « SIAS, Atticus Rush » (groupe de reprises) :
+// un seed d'un seul mot exige le nom exact. « Кино » n'appelle donc pas
+// « Кино с шипами ». Un seed de plusieurs mots tolère les espaces perdus
+// (« chloe stevenson » / « chloestevenson~ »).
+function flowArtistMatch(artist, seed) {
+  const artistKey = flowLooseKey(artist);
+  const seedKey = flowLooseKey(seed);
+  if (!artistKey || !seedKey || !artistKey.startsWith(seedKey)) return false;
+  if (artistKey === seedKey) return true;
+  const seedText = flowArtistName(seed);
+  if (!seedText) return false;
+  return seedText.split(/\s+/).length > 1;
+}
+
+// « The Neighbourhood - Sweater Weather (Official Video) » → « The Neighbourhood »
+function flowTitleArtist(track) {
+  const title = String(track?.title || "");
+  const m = title.match(/^(.{2,60}?)\s+[-–—]\s+/);
+  if (!m) return "";
+  const cand = m[1].trim();
+  if (!cand || /official|video|audio|lyric|slowed|reverb|sped|nightcore|clip|hd\b/i.test(cand)) return "";
+  if (/^(remix|cover|live|edit|mix)$/i.test(cand)) return "";
+  return cand;
+}
+
+async function flowResolveArtist(track) {
+  const candidates = [];
+  const fromTitle = flowTitleArtist(track);
+  if (fromTitle) candidates.push(fromTitle);
+  const raw = String(track?.artist || "").trim();
+  if (raw && raw !== "—") candidates.push(raw);
+
+  for (const candidate of candidates.slice(0, 2)) {
+    const key = flowLooseKey(candidate);
+    if (key.length < 2) continue;
+    let cached = flowArtistCache.get(key);
+    if (!cached || Date.now() - cached.at > 30 * 60_000) {
+      const users = await searchUsers(candidate, 5).catch(() => []);
+      cached = { at: Date.now(), users: users || [] };
+      flowArtistCache.set(key, cached);
+    }
+    // Les artistes russes sont souvent plus petits sur SoundCloud : seuil
+    // adapté pour que le cyrillique puisse réellement nourrir le Flow.
+    const cyrillic = /[\u0400-\u04ff]/.test(candidate);
+    const minFollowers = cyrillic ? 500 : FLOW_ARTIST_MIN_FOLLOWERS;
+    const minTracks = cyrillic ? 2 : FLOW_ARTIST_MIN_TRACKS;
+    const best = (cached.users || []).find(
+      (u) => flowLooseKey(u.title) === key && (u.followers || 0) >= minFollowers && (u.trackCount || 0) >= minTracks
+    );
+    if (best) return { id: best.id, name: best.title, seed: candidate };
+  }
+  return null;
+}
+
+function flowPopScore(t) {
+  return Math.log10((t?.plays || 0) + 10) + Math.log10((t?.likes || 0) + 10);
+}
+
+// Ce que le Flow garde en tête : les likes, les écoutes hors Flow (S.played)
+// et les réactions aux titres découverts (finis ou sautés). C'est la partie
+// « il s'adapte » : un artiste souvent sauté perd des points, un artiste
+// écouté jusqu'au bout en gagne.
+function flowSignals() {
+  if (!S.flow.signals || typeof S.flow.signals !== "object") S.flow.signals = {};
+  return S.flow.signals;
+}
+
+function flowArtistKey(track) {
+  return flowLooseKey(track?.flowSeed || track?.artist || "");
+}
+
+function flowTaste() {
+  const likedArtists = new Set();
+  for (const t of flowLikedTracks()) {
+    for (const name of [t.artist, flowTitleArtist(t)]) {
+      const key = flowLooseKey(name);
+      if (key.length > 2) likedArtists.add(key);
+    }
+  }
+  const playedArtists = new Map();
+  for (const t of (S.played || []).slice(0, 40)) {
+    const key = flowLooseKey(t.artist);
+    if (key.length < 3) continue;
+    playedArtists.set(key, (playedArtists.get(key) || 0) + 1);
+  }
+  return { likedArtists, playedArtists, signals: flowSignals() };
+}
+
+function flowHeardSet() {
+  return new Set((S.flow?.seen || []).slice(0, FLOW_SEEN_RECENT).map(String));
+}
+
+function flowFeedback(track, kind) {
+  if (!track?.flowSimilar) return; // les likes ne sont pas notés
+  const key = flowArtistKey(track);
+  if (!key) return;
+  const signals = flowSignals();
+  const row = signals[key] || { name: track.flowSeed || track.artist || "", done: 0, skip: 0, at: 0 };
+  if (kind === "done") row.done = Math.min(20, (row.done || 0) + 1);
+  else row.skip = Math.min(20, (row.skip || 0) + 1);
+  row.at = Date.now();
+  signals[key] = row;
+  const keys = Object.keys(signals);
+  if (keys.length > 120) {
+    keys.sort((a, b) => (signals[a].at || 0) - (signals[b].at || 0));
+    for (const k of keys.slice(0, keys.length - 120)) delete signals[k];
+  }
+  saveSoon();
+}
+
+function flowScore(t, mood, taste) {
+  let score = flowPopScore(t);
+  const artist = flowArtistKey(t);
+  if (artist) {
+    if (taste.likedArtists.has(artist)) score += 2.2;
+    const hears = taste.playedArtists.get(artist) || 0;
+    if (hears) score += 0.9 + Math.min(1.2, hears * 0.3);
+    const sig = taste.signals[artist];
+    if (sig) {
+      score += Math.min(2, (sig.done || 0) * 0.7);
+      score -= Math.min(3, (sig.skip || 0) * 1.1);
+    }
+  }
+  // L'ambiance ne fabrique rien : elle remonte seulement les titres qui
+  // portent déjà ses mots-clés dans leur genre ou leur titre.
+  score += Math.min(3, moodHits(t, mood.keywords || []) * 0.75);
+  // Un souffle d'aléatoire évite de resservir exactement la même suite.
+  score += Math.random() * 0.6;
+  return score;
+}
+
+async function flowSimilarPool(force = false, wave = 0) {
+  if (!force && flowSimCache.items.length && Date.now() - flowSimCache.at < 10 * 60_000) {
+    return flowSimCache.items;
+  }
+  const liked = flowOrderedLikes();
+  if (liked.length < 2) return [];
+  const likedIds = new Set(liked.map((t) => String(t.id)));
+  const songKeys = liked.map((t) => flowSongKey(t.title)).filter(Boolean);
+  for (const t of flowSimCache.items) {
+    const k = flowSongKey(t.title, t.flowSeed || t.artist);
+    if (k) songKeys.push(k);
+  }
+
+  // Après la première vague, le Flow ajoute deux artistes écoutés hors Flow :
+  // il se rapproche de ce que 23:59 lance lui-même, pas seulement des likes.
+  const extras =
+    wave > 0
+      ? (S.played || [])
+          .filter((t) => t && t.id && !t.live && !t.flowSimilar && !corruptTrack(t) && !isLikedTrack(t.id))
+          .slice(0, 2)
+      : [];
+  const anchorsAll = [...liked, ...extras];
+
+  // Chaque vague résout huit artistes différents et tourne sur les likes :
+  // la réserve est bien plus profonde que les cinq artistes précédents.
+  const offset = (wave * FLOW_WAVE_ARTISTS) % anchorsAll.length;
+  const rotated = anchorsAll.slice(offset).concat(anchorsAll.slice(0, offset));
+  const batch = rotated.slice(0, FLOW_WAVE_ARTISTS);
+  // Deux artistes écoutés hors Flow remplacent les deux derniers likes de la
+  // vague : la résolution reste à huit artistes, donc rapide sur téléphone.
+  for (let i = 0; i < extras.length && i < batch.length; i++) {
+    if (!batch.some((t) => sameId(t.id, extras[i].id))) batch[batch.length - 1 - i] = extras[i];
+  }
+  const hits = await Promise.all(batch.map((a) => flowResolveArtist(a).catch(() => null)));
+  const resolved = [];
+  const seenArtists = new Set();
+  for (const hit of hits) {
+    if (!hit) continue;
+    const key = String(hit.id);
+    if (seenArtists.has(key)) continue;
+    seenArtists.add(key);
+    resolved.push(hit);
+  }
+  if (!resolved.length) {
+    if (!flowSimCache.items.length) flowSimCache = { at: Date.now(), items: [], artists: [], wave };
+    return flowSimCache.items;
+  }
+
+  // Au-delà du premier tour, on pagine le catalogue SoundCloud de l'artiste
+  // (offset 30, 60…) au lieu de rechercher deux fois les mêmes titres.
+  const round = Math.floor(wave / Math.ceil(anchorsAll.length / FLOW_WAVE_ARTISTS));
+  const pageOffset = round * 30;
+  const mood = flowMood();
+  const taste = flowTaste();
+  const pages = await Promise.all(
+    resolved.map((a) =>
+      searchTracks(a.seed || a.name, 30, pageOffset)
+        .then((items) => ({ artist: a, items: items || [] }))
+        .catch(() => null)
+    )
+  );
+
   const out = [];
-  const seen = new Set();
-  for (let round = 0; ; round++) {
-    let added = false;
-    for (const list of lists) {
-      const t = list[round];
-      if (!t) continue;
+  const keep = new Set(flowSimCache.items.map((t) => String(t.id)));
+  for (const page of pages.filter(Boolean)) {
+    const seedText = normText(page.artist.seed || page.artist.name);
+    const seedKey = flowLooseKey(page.artist.seed || page.artist.name);
+    if (!seedText || !seedKey) continue;
+    let taken = 0;
+    const ranked = page.items
+      .filter((t) => t && t.id && !t.live && !t.drm && t.full !== false)
+      .filter((t) => {
+        if (/\b(karaoke|tribute|backing track|cover by)\b/i.test(t.title || "")) return false;
+        // L'artiste réel doit commencer par le seed (« Theodora, Jolagreen,
+        // Luidji ») : cela écarte les groupes de reprises, les réuploads et
+        // les titres où l'artiste n'est qu'un featuring secondaire.
+        return flowArtistMatch(t.artist, page.artist.seed || page.artist.name);
+      })
+      .map((t) => ({ t, score: flowScore(t, mood, taste) }))
+      .sort((a, b) => b.score - a.score)
+      .map((x) => x.t);
+    for (const t of ranked) {
+      if (taken >= 10) break;
       const key = String(t.id);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push(t);
-      added = true;
+      if (likedIds.has(key) || keep.has(key)) continue;
+      if (flowScriptBlocked(t)) continue;
+      if (!t.duration || t.duration < 30) continue;
+      // Une seule version par morceau : remix, slowed, edit et réupload du
+      // même titre ne doivent pas remplir la file.
+      const base = flowSongKey(t.title, page.artist.seed || page.artist.name);
+      if (base && songKeys.some((k) => flowSameSong(k, base))) continue;
+      keep.add(key);
+      if (base) songKeys.push(base);
+      taken += 1;
+      out.push({ ...t, flowSimilar: true, flowV: 2, flowSeed: page.artist.name });
     }
-    if (!added) break;
-  }
-  return out;
-}
-
-async function flowBuild(limit = 24) {
-  const seen = new Set((S.player.queue || []).map((t) => String(t.id)));
-  if (S.player.current?.id) seen.add(String(S.player.current.id));
-
-  let items = [];
-  try {
-    const data = await personalFeed(flowSeeds());
-    items = interleaveFlow(data.rails);
-  } catch (e) {
-    console.warn("flow feed", e);
   }
 
-  items = items.filter((t) => {
-    if (!t || t.live) return false;
+  // Les nouveautés passent devant : la réserve tourne avec les écoutes.
+  const merged = [...out, ...flowSimCache.items];
+  const byId = new Map();
+  for (const t of merged) {
     const key = String(t.id);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-
-  // Secours : si le profil est trop étroit, on élargit autour du titre courant
-  // ou du dernier titre écouté, sans jamais retomber sur du hasard pur.
-  if (items.length < 6) {
-    const current = S.player.current || (S.played || [])[0] || null;
-    if (current?.id) {
-      try {
-        const more = await related(current.id);
-        for (const t of more || []) {
-          if (!t || t.live) continue;
-          const key = String(t.id);
-          if (seen.has(key)) continue;
-          seen.add(key);
-          items.push(t);
-        }
-      } catch {}
-    }
+    if (!byId.has(key)) byId.set(key, t);
   }
-  return items.slice(0, limit);
+  const items = [...byId.values()].slice(0, FLOW_POOL_MAX);
+  flowSimCache = {
+    at: Date.now(),
+    items,
+    artists: [...new Set([...(flowSimCache.artists || []), ...resolved.map((a) => a.name)])],
+    wave,
+  };
+  if (items.length) flowPreviewCache = { at: Date.now(), items: items.slice(0, 10), mood: mood.id };
+  return items;
 }
 
-async function flowMore() {
-  if (!S.flow.active || flowLoading) return 0;
-  flowLoading = true;
-  try {
-    const list = await flowBuild(18);
-    if (!list.length) return 0;
-    S.player.queue.push(...list);
-    saveSoon();
-    return list.length;
-  } catch (e) {
-    console.warn("flow more", e);
-    return 0;
-  } finally {
-    flowLoading = false;
+function isFlowQueueTrack(track) {
+  return !!track && (isLikedTrack(track.id) || (!!track.flowSimilar && track.flowV === 2));
+}
+
+// Le mot-clé doit commencer un mot : « emo » ne doit pas sortir de « demo »,
+// ni « rain » de « brain ». Les suffixes restent acceptés (sad → sadness).
+function keywordStartsWord(hay, keyword) {
+  const key = normText(keyword);
+  if (!key) return false;
+  const safe = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp("(^|[^a-z0-9])" + safe).test(hay);
+}
+
+function moodHits(track, keywords) {
+  if (!keywords.length) return 0;
+  const hay = normText([track?.title, track?.artist, track?.genre].join(" "));
+  let hits = 0;
+  for (const k of keywords) {
+    if (keywordStartsWord(hay, k)) hits += 1;
   }
+  return hits;
+}
+
+function flowAnchors(tracks, mood) {
+  if (!mood.keywords.length) return tracks;
+  const scored = tracks
+    .map((t) => ({ t, hits: moodHits(t, mood.keywords) }))
+    .filter((x) => x.hits > 0)
+    .sort((a, b) => b.hits - a.hits);
+  // Aucun like ne porte l'ambiance : les requêtes d'ambiance prennent le
+  // relais, et le profil complet reste la base.
+  return scored.length ? scored.map((x) => x.t) : tracks;
+}
+
+function flowBasis() {
+  const mood = flowMood();
+  const liked = (S.lib.tracks || []).filter((t) => t && !t.live);
+  const anchors = flowAnchors(liked, mood);
+  const basis = anchors.length ? anchors : liked;
+  return {
+    mood,
+    likes: liked.length,
+    genres: flowTopGenres(basis, 6),
+    artists: flowTopArtists(basis, 6).map((a) => a.name),
+  };
+}
+
+function flowRanked(list, mood, taste) {
+  return list
+    .map((t) => ({ t, score: flowScore(t, mood, taste) }))
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.t);
+}
+
+function flowMore() {
+  if (!S.flow.active) return Promise.resolve(0);
+  if (S.player.queue.length - S.player.index >= 12) return Promise.resolve(0);
+  if (flowMorePromise) return flowMorePromise;
+  flowMorePromise = (async () => {
+    try {
+      const liked = flowOrderedLikes();
+      if (!liked.length) return 0;
+      const mood = flowMood();
+      const taste = flowTaste();
+      const currentId = S.player.current?.id;
+      const queued = new Set(S.player.queue.map((t) => String(t.id)));
+      const heard = flowHeardSet();
+      const fresh = (t) => !sameId(t.id, currentId) && !queued.has(String(t.id)) && !heard.has(String(t.id));
+      const playable = (t) => fresh(t) && (taste.signals[flowArtistKey(t)]?.skip || 0) < 2;
+
+      let pool = await flowSimilarPool().catch(() => []);
+      let simOpen = pool.filter(playable);
+      // Réserve trop courte : nouvelle vague d'artistes avant de recycler.
+      if (simOpen.length < 12) {
+        pool = await flowSimilarPool(true, (flowSimCache.wave || 0) + 1).catch(() => pool);
+        simOpen = pool.filter(playable);
+      }
+      simOpen = flowRanked(simOpen, mood, taste);
+
+      // Les likes ne reviennent qu'après 60 titres de Flow, et un sur huit.
+      const likesOpen = liked.filter(fresh);
+      const add = [];
+      const added = new Set();
+      let li = 0;
+      let si = 0;
+      let likesAdded = 0;
+      const likeSlot = 5 + Math.floor(Math.random() * 6); // 6e à 11e piste
+      const takeLike = () => {
+        while (li < likesOpen.length && added.has(String(likesOpen[li].id))) li++;
+        if (li >= likesOpen.length) return null;
+        const t = likesOpen[li++];
+        added.add(String(t.id));
+        return t;
+      };
+      const takeSim = () => {
+        while (si < simOpen.length && added.has(String(simOpen[si].id))) si++;
+        if (si >= simOpen.length) return null;
+        const t = simOpen[si++];
+        added.add(String(t.id));
+        return t;
+      };
+      for (let slot = 0; slot < 15; slot++) {
+        let t = null;
+        if (slot === likeSlot && likesAdded < 2) {
+          t = takeLike();
+          if (t) likesAdded++;
+        }
+        if (!t) t = takeSim();
+        if (!t && likesAdded < 2) {
+          t = takeLike();
+          if (t) likesAdded++;
+        }
+        if (!t) break;
+        add.push(t);
+      }
+
+      // Réserve entendue en entier : on rouvre les découvertes les plus
+      // anciennes plutôt que de revenir aux likes toutes les trois minutes.
+      if (add.length < 6) {
+        const seenIndex = new Map((S.flow.seen || []).map((id, i) => [String(id), i]));
+        const replay = pool
+          .filter((t) => !sameId(t.id, currentId) && !queued.has(String(t.id)) && !added.has(String(t.id)))
+          .map((t) => ({
+            t,
+            age: seenIndex.get(String(t.id)) ?? 999,
+            score: flowScore(t, mood, taste),
+          }))
+          .sort((a, b) => b.age - a.age || b.score - a.score)
+          .map((x) => x.t);
+        for (const t of replay) {
+          if (add.length >= 15) break;
+          added.add(String(t.id));
+          add.push(t);
+        }
+      }
+
+      if (!add.length) return 0;
+      S.player.queue.push(...add);
+      saveSoon();
+      return add.length;
+    } catch (e) {
+      console.warn("flow more", e);
+      return 0;
+    }
+  })().finally(() => {
+    flowMorePromise = null;
+  });
+  return flowMorePromise;
 }
 
 function flowKeepFresh() {
-  if (!S.flow.active) return;
-  if (S.player.queue.length - S.player.index >= 6) return;
+  if (!S.flow.active || flowStarting) return;
+  if (S.player.queue.length - S.player.index >= 7) return;
   flowMore().catch(() => {});
 }
 
@@ -567,8 +1170,8 @@ function renderFlowTag() {
 }
 
 async function flowStart(restart = false) {
-  if (!hasTaste()) {
-    toast("Le Flow s'active après vos premières écoutes");
+  if (!(S.lib.tracks || []).length) {
+    toast("Aimez quelques titres pour lancer le Flow");
     go("#/search");
     setTimeout(() => el.search.focus(), 120);
     return;
@@ -583,9 +1186,9 @@ async function flowStart(restart = false) {
   else viewFlow();
   try {
     toast("Construction de votre Flow…");
-    const list = await flowBuild(24);
+    const list = flowOrderedLikes();
     if (!list.length) {
-      toast("Flow indisponible pour le moment");
+      toast("Aimez quelques titres pour lancer le Flow");
       flowStarting = false;
       viewFlow();
       return;
@@ -594,11 +1197,20 @@ async function flowStart(restart = false) {
     S.flow.startedAt = Date.now();
     S.player.shuffle = false;
     el.shuffleBtn.classList.remove("on");
-    playTrack(list[0], list, 0, { flow: true });
+    // Départ léger : un seul like en ouverture, la découverte prend la suite.
+    const heard = flowHeardSet();
+    const opener = list.find((t) => !heard.has(String(t.id))) || list[0];
+    S.player.queue = [opener];
+    playTrack(opener, S.player.queue, 0, { flow: true });
     save();
     renderFlowTag();
     flowStarting = false;
     viewFlow();
+    const added = await flowMore();
+    if (added && S.flow.active && parseHash().parts[0] === "flow") {
+      toast("Flow prêt · découverte activée");
+      viewFlow();
+    }
   } finally {
     flowStarting = false;
   }
@@ -623,22 +1235,39 @@ function flowPreviewHtml(items) {
   </div>`;
 }
 
+function flowMoodChips() {
+  const mood = flowMood();
+  return `<div class="flow-moods" role="group" aria-label="Ambiance du Flow">
+    ${FLOW_MOODS.map(
+      (m) => `<button class="mood-chip${m.id === mood.id ? " on" : ""}" data-act="flow-mood" data-mood="${m.id}">${m.label}</button>`
+    ).join("")}
+  </div>`;
+}
+
+function flowMoodLine(mood) {
+  return mood.id === "mix"
+    ? "Un titre aimé de temps en temps, surtout des artistes proches que vous n'avez pas encore entendus."
+    : `Ambiance ${mood.label} : les titres et découvertes qui portent cette ambiance remontent, sans changer vos artistes.`;
+}
+
 async function viewFlow(seq = routeSeq) {
   setNav("flow");
+  const mood = flowMood();
   const basis = flowBasis();
+  const hasLikes = basis.likes > 0;
   const active = !!S.flow.active && S.player.queue.length > 0;
   const current = S.player.current || S.player.queue[S.player.index] || S.player.queue[0] || null;
 
   if (flowStarting && !active) {
     el.view.innerHTML = `
-      <div class="eyebrow">Mode Flow</div>
+      <div class="eyebrow">Mode Flow · ${esc(mood.label)}</div>
       <h1 class="h1">La suite,<br/><em>sans choisir.</em></h1>
-      <p class="sub">Construction de votre Flow à partir des recherches, écoutes et titres aimés de cet appareil.</p>
+      <p class="sub">Construction du Flow à partir de vos titres aimés et de l'ambiance choisie.</p>
       <section class="hero flow-hero">
         <div class="hero-copy">
           <div class="eyebrow">Calcul en cours</div>
-          <h2 class="h1">Votre profil<br/><em>prépare la suite.</em></h2>
-          <p class="sub">Le Flow interroge les sources publiques et entrelace les résultats. Cela peut prendre quelques secondes.</p>
+          <h2 class="h1">Vos likes<br/><em>préparent la suite.</em></h2>
+          <p class="sub">Le Flow part de vos likes, retrouve les artistes et les genres réels, puis cherche leurs voisins. Cela peut prendre quelques secondes.</p>
           <div class="hero-actions"><button class="solid-btn" disabled>Construction…</button></div>
         </div>
       </section>
@@ -650,9 +1279,10 @@ async function viewFlow(seq = routeSeq) {
     S.done.flow = S.player.queue.slice();
     const upcoming = S.player.queue.slice(S.player.index + 1, S.player.index + 12);
     el.view.innerHTML = `
-      <div class="eyebrow">Mode Flow · actif</div>
+      <div class="eyebrow">Mode Flow · actif · ${mood.id === "mix" ? "Découverte" : esc(mood.label)}</div>
       <h1 class="h1">La suite,<br/><em>sans choisir.</em></h1>
-      <p class="sub">Votre Flow continue à partir de vos recherches, de vos écoutes et de vos titres aimés.</p>
+      <p class="sub">${esc(flowMoodLine(mood))}</p>
+      ${flowMoodChips()}
       <section class="hero flow-hero">
         ${current?.artwork ? `<div class="hero-backdrop" ${artStyle(current.artwork)}></div>` : ""}
         <div class="hero-art" ${artStyle(current?.artwork)}></div>
@@ -673,63 +1303,70 @@ async function viewFlow(seq = routeSeq) {
           upcoming.length
             ? `<div class="tracks">
                 <div class="tracks-head"><div>#</div><div>Titre</div><div class="col-album">Genre</div><div>Durée</div></div>
-                ${upcoming.map((t, i) => trackRow(t, S.player.index + 1 + i, S.player.queue)).join("")}
+                ${upcoming.map((t, i) => trackRow(t, i, S.player.queue)).join("")}
               </div>`
             : `<div class="empty"><h2 class="h2">File en cours de préparation</h2><p>Le Flow ajoutera de nouveaux titres automatiquement.</p></div>`
         }
       </section>
-      <p class="flow-note">La file se complète toute seule à l'approche de la fin. Aucun titre n'est choisi au hasard : tout part de votre profil local.</p>`;
+      <p class="flow-note">Un titre aimé de temps en temps, le reste en découverte signée par les artistes de vos likes. L'ambiance pondère, elle n'invente jamais un genre.</p>`;
     return;
   }
 
-  const cached = flowPreviewCache.items.length && Date.now() - flowPreviewCache.at < 120000 ? flowPreviewCache.items : [];
+  const opener = hasLikes ? flowOrderedLikes().slice(0, 2) : [];
+  const cached =
+    flowPreviewCache.items.length && Date.now() - flowPreviewCache.at < 5 * 60_000
+      ? [...opener, ...flowPreviewCache.items].slice(0, 10)
+      : [];
+  const shown = cached.length ? cached : opener;
+  if (hasLikes && !flowPreviewCache.items.length) {
+    // Prépare l'aperçu en arrière-plan : le lancement du Flow sera plus rapide.
+    flowSimilarPool()
+      .then(() => {
+        if (!S.flow.active && parseHash().parts[0] === "flow") viewFlow();
+      })
+      .catch(() => {});
+  }
   el.view.innerHTML = `
     <div class="eyebrow">Mode Flow · FLXSL</div>
     <h1 class="h1">La suite,<br/><em>sans choisir.</em></h1>
-    <p class="sub">Un enchaînement construit à partir de vos recherches, de vos écoutes et de vos titres aimés. Pas de hasard : votre profil décide.</p>
+    <p class="sub">Un enchaînement en découverte, ancré sur les artistes de vos titres aimés. Choisissez une ambiance, le Flow garde votre style.</p>
+    ${flowMoodChips()}
     <section class="hero flow-hero">
       <div class="hero-copy">
-        <div class="eyebrow">Flow personnel</div>
+        <div class="eyebrow">${mood.id === "mix" ? "Flow personnel" : "Ambiance " + esc(mood.label)}</div>
         <h2 class="h1">Votre musique<br/><em>continue.</em></h2>
-        <p class="sub">Le Flow entrelace les découvertes issues de votre fil, puis complète la file automatiquement. Vous pouvez l'interrompre à tout moment.</p>
+        <p class="sub">${esc(flowMoodLine(mood))} L'ambiance pondère la suite, elle ne change jamais le contenu.</p>
         <div class="hero-actions">
-          <button class="solid-btn" data-act="flow-start">Lancer le Flow</button>
+          ${
+            hasLikes
+              ? `<button class="solid-btn" data-act="flow-start">Lancer le Flow${mood.id === "mix" ? "" : " · " + esc(mood.label)}</button>`
+              : `<button class="solid-btn" data-act="start-search">Aimer des titres d'abord</button>`
+          }
           <button class="ghost-btn" data-act="start-search">Affiner mes goûts</button>
         </div>
       </div>
     </section>
     <section class="rail-sec">
-      <header class="rail-head"><h2 class="h2">Ce qui nourrit votre Flow</h2><span class="mono">Profil local · aucun compte</span></header>
+      <header class="rail-head"><h2 class="h2">Ce qui nourrit votre Flow</h2><span class="mono">Titres aimés · aucun compte</span></header>
       <div class="flow-basis">
-        <div><span>Recherches</span><p>${basis.searches.length ? basis.searches.map(esc).join(" · ") : "Aucune recherche récente"}</p></div>
-        <div><span>Styles écoutés</span><p>${basis.genres.length ? basis.genres.map(esc).join(" · ") : "Pas encore assez d'écoutes"}</p></div>
-        <div><span>Artistes</span><p>${basis.artists.length ? basis.artists.map(esc).join(" · ") : "Aucun artiste écouté"}</p></div>
+        <div><span>Titres aimés</span><p>${hasLikes ? `${basis.likes} titre${basis.likes > 1 ? "s" : ""}${mood.id === "mix" ? "" : ` · ambiance ${esc(mood.label)}`}` : "Aucun titre aimé pour le moment"}</p></div>
+        <div><span>Styles aimés</span><p>${basis.genres.length ? basis.genres.map(esc).join(" · ") : "Pas encore assez de styles"}</p></div>
+        <div><span>Artistes aimés</span><p>${basis.artists.length ? basis.artists.map(esc).join(" · ") : "Aucun artiste aimé"}</p></div>
       </div>
     </section>
     <section class="rail-sec">
-      <header class="rail-head"><h2 class="h2">Aperçu du Flow</h2><span class="mono">${cached.length ? cached.length + " titres" : "Calcul en cours"}</span></header>
-      <div id="flowPreview">${cached.length ? flowPreviewHtml(cached) : skeleton(6)}</div>
+      <header class="rail-head"><h2 class="h2">Aperçu du Flow</h2><span class="mono">${cached.length ? cached.length + " titres" : hasLikes ? "Découverte en préparation" : "En attente de likes"}</span></header>
+      <div id="flowPreview">${
+        shown.length
+          ? flowPreviewHtml(shown)
+          : hasLikes
+            ? skeleton(6)
+            : `<div class="empty"><h2 class="h2">Le Flow part de vos likes</h2><p>Aimez des titres avec le cœur, puis revenez ici. Les ambiances s'appuient sur ces titres et sur rien d'autre.</p><div class="hero-actions" style="justify-content:center;margin-top:18px"><button class="solid-btn" data-act="start-search">Commencer une recherche</button></div></div>`
+      }</div>
     </section>
-    <p class="flow-note">Le Flow utilise uniquement les recherches, écoutes et titres aimés enregistrés sur cet appareil. Aucune donnée n'est envoyée à un serveur FLXSL.</p>`;
+    <p class="flow-note">Le Flow s'appuie sur votre bibliothèque et sur le catalogue public des artistes que vous aimez. Aucune donnée n'est envoyée à un serveur FLXSL.</p>`;
 
-  if (!hasTaste()) {
-    $("#flowPreview").innerHTML = `<div class="empty"><h2 class="h2">Le Flow attend vos premiers signaux</h2><p>Recherchez un artiste, écoutez un titre ou aimez une musique pour l'activer.</p><div class="hero-actions" style="justify-content:center;margin-top:18px"><button class="solid-btn" data-act="start-search">Commencer une recherche</button></div></div>`;
-    return;
-  }
-  if (cached.length) return;
-
-  let items = [];
-  try {
-    const data = await personalFeed(flowSeeds());
-    items = interleaveFlow(data.rails).slice(0, 12);
-  } catch (e) {
-    console.warn("flow preview", e);
-  }
-  if (seq !== routeSeq) return;
-  flowPreviewCache = { at: Date.now(), items };
-  S.done.flow = items;
-  const box = $("#flowPreview");
-  if (box) box.innerHTML = flowPreviewHtml(items);
+  if (!hasLikes) return;
 }
 
 function viewWelcome() {
@@ -765,30 +1402,61 @@ function viewWelcome() {
     <p class="onboard-note mono">0 publicité · 0 compte · qualité HLS</p>`;
 }
 
-async function viewHome(seq = routeSeq) {
-  setNav("home");
-  if (!hasTaste()) return viewWelcome();
+// Le fil d'accueil est coûteux : plusieurs catalogues sont interrogés en
+// parallèle. On garde le dernier résultat pour afficher l'accueil
+// instantanément et on ne relance le calcul que si les graines changent ou
+// après HOME_TTL. Le cache disque couvre aussi le redémarrage de l'app.
+const HOME_TTL = 10 * 60_000;
+const HOME_MAX_AGE = 24 * 60 * 60_000;
+const HOME_STORE_KEY = "flxsl-home-feed-v1";
 
-  el.view.innerHTML = `
-    <div class="eyebrow">Session FLXSL</div>
-    <h1 class="h1">Votre fil.</h1>
-    <p class="sub">Construit par vos recherches et vos écoutes.</p>
-    <div style="margin-top:26px">${skeleton()}</div>`;
-
-  let data = { rails: [] };
-  let networkError = null;
+function readHomeCache() {
   try {
-    data = await personalFeed(recommendationSeeds());
-  } catch (e) {
-    networkError = e;
+    const parsed = JSON.parse(localStorage.getItem(HOME_STORE_KEY) || "null");
+    if (!parsed || !parsed.data || !Array.isArray(parsed.data.rails)) return null;
+    const at = Number(parsed.at) || 0;
+    if (Date.now() - at > HOME_MAX_AGE) return null;
+    return { key: String(parsed.key || ""), at, data: parsed.data };
+  } catch {
+    return null;
   }
-  // Une navigation pendant le chargement ne doit pas être écrasée par
-  // l'ancienne vue quand sa requête se termine.
-  if (seq !== routeSeq) return;
+}
 
-  S.done.home = (data.rails || []).flatMap((r) => r.items || []);
+let homeCache = readHomeCache();
+let homeFeedPromise = null;
+let homeFeedKey = "";
+
+function saveHomeCache() {
+  if (!homeCache) return;
+  try {
+    localStorage.setItem(HOME_STORE_KEY, JSON.stringify(homeCache));
+  } catch {
+    // Quota atteint : la copie mémoire suffit pour la session.
+  }
+}
+
+function fetchHomeFeed(seeds, key) {
+  if (homeFeedPromise && homeFeedKey === key) return homeFeedPromise;
+  homeFeedKey = key;
+  homeFeedPromise = personalFeed(seeds).then(
+    (data) => {
+      homeFeedPromise = null;
+      homeFeedKey = "";
+      return data;
+    },
+    (err) => {
+      homeFeedPromise = null;
+      homeFeedKey = "";
+      throw err;
+    }
+  );
+  return homeFeedPromise;
+}
+
+function renderHomeFeed(data, networkError = null) {
+  S.done.home = (data?.rails || []).flatMap((r) => r.items || []);
   const recent = (S.played || []).slice(0, 12);
-  const first = recent[0] || data.rails?.[0]?.items?.[0] || null;
+  const first = recent[0] || data?.rails?.[0]?.items?.[0] || null;
 
   const hero = first
     ? `
@@ -812,7 +1480,7 @@ async function viewHome(seq = routeSeq) {
   const recentRail = recent.length
     ? railSection("Reprendre l'écoute", recent, "track", "Votre historique")
     : "";
-  const rails = (data.rails || [])
+  const rails = (data?.rails || [])
     .map((r) => railSection(r.title, r.items, "track", r.subtitle || ""))
     .join("");
 
@@ -826,6 +1494,7 @@ async function viewHome(seq = routeSeq) {
       </div>
     </div>`;
 
+  const scroll = el.view.scrollTop;
   el.view.innerHTML = `
     <div class="eyebrow">Session FLXSL</div>
     <h1 class="h1">Votre fil.</h1>
@@ -834,12 +1503,55 @@ async function viewHome(seq = routeSeq) {
     ${hero}
     ${recentRail}
     ${rails || (recent.length ? "" : empty)}`;
+  el.view.scrollTop = scroll;
+}
+
+async function viewHome(seq = routeSeq) {
+  setNav("home");
+  if (!hasTaste()) return viewWelcome();
+
+  const seeds = recommendationSeeds();
+  const key = JSON.stringify(seeds);
+  const cached = homeCache && Date.now() - homeCache.at < HOME_MAX_AGE ? homeCache : null;
+
+  // Affichage immédiat du dernier fil : aucun squelette à chaque retour.
+  if (cached) renderHomeFeed(cached.data);
+  else
+    el.view.innerHTML = `
+      <div class="eyebrow">Session FLXSL</div>
+      <h1 class="h1">Votre fil.</h1>
+      <p class="sub">Construit par vos recherches et vos écoutes.</p>
+      <div style="margin-top:26px">${skeleton()}</div>`;
+
+  // Données encore valables pour ces graines : aucun appel réseau.
+  if (cached && cached.key === key && Date.now() - cached.at < HOME_TTL) return;
+
+  let data = null;
+  let networkError = null;
+  try {
+    data = await fetchHomeFeed(seeds, key);
+  } catch (e) {
+    networkError = e;
+  }
+  // Une navigation pendant le chargement ne doit pas écraser la vue active.
+  if (seq !== routeSeq) return;
+
+  if (!data) {
+    if (!cached) renderHomeFeed({ rails: [] }, networkError);
+    return;
+  }
+  homeCache = { key, at: Date.now(), data };
+  saveHomeCache();
+  // Cache présent : la vue reste stable pendant que les données se
+  // rafraîchissent. Le prochain passage sur l'accueil les affichera.
+  if (!cached) renderHomeFeed(data);
 }
 
 // ------------------------------------------------------------- search view
 
 let searchTimer = 0;
 let searchKind = "tracks";
+const SEARCH_LIMIT = 30;
 let lastQuery = "";
 let lastRenderedQuery = "";
 let searchSeq = 0;
@@ -873,6 +1585,51 @@ async function runSearch(q) {
   if (!out) return;
   const rseq = routeSeq;
   const sseq = ++searchSeq;
+  const kind = searchKind;
+  const stillCurrent = () => rseq === routeSeq && sseq === searchSeq && kind === searchKind;
+
+  let paintedList = "";
+  let paintedFinal = false;
+  let finished = false;
+  const paint = (items, final = true) => {
+    if (!stillCurrent()) return;
+    const list = items || [];
+    // Les sources rapides arrivent l'une après l'autre. Si la liste finale
+    // est identique au dernier partiel, retirer seulement la mention en
+    // cours plutôt que reconstruire toutes les lignes.
+    const body = `${kind}:${list.map((t) => t.id).join("|")}`;
+    if (body === paintedList) {
+      if (final && !paintedFinal) {
+        out.querySelector(".search-more")?.remove();
+        paintedFinal = true;
+      }
+      return;
+    }
+    paintedList = body;
+    paintedFinal = final;
+    if (!list.length) {
+      out.innerHTML = `<div class="empty"><h2 class="h2">Rien trouvé</h2><p>Essayez un autre terme.</p></div>`;
+      return;
+    }
+    const more = final || list.length >= SEARCH_LIMIT ? "" : `<p class="mono search-more">Autres sources en cours…</p>`;
+    if (kind === "tracks") {
+      out.innerHTML = `
+        <div class="rail-head"><h2 class="h2">Titres</h2><span class="mono">${list.length} résultats</span></div>
+        <div class="tracks">
+          <div class="tracks-head"><div>#</div><div>Titre</div><div class="col-album">Genre</div><div>Durée</div></div>
+          ${list.map((t, i) => trackRow(t, i, list)).join("")}
+        </div>${more}`;
+      return;
+    }
+    if (kind === "users") {
+      out.innerHTML = `<div class="rail-head"><h2 class="h2">Artistes</h2><span class="mono">${list.length}</span></div>
+        <div class="grid-cards">${list.map(artistCard).join("")}</div>`;
+      return;
+    }
+    out.innerHTML = `<div class="rail-head"><h2 class="h2">Playlists</h2><span class="mono">${list.length}</span></div>
+      <div class="grid-cards">${list.map(playlistCard).join("")}</div>`;
+  };
+
   try {
     if (!q.trim()) {
       lastRenderedQuery = "";
@@ -880,34 +1637,25 @@ async function runSearch(q) {
       return;
     }
     lastRenderedQuery = q;
+    // Recherche lancée depuis une zone vide : afficher tout de suite un
+    // squelette, sinon l'écran reste noir pendant la première réponse.
+    if (!out.children.length) out.innerHTML = skeleton(8);
     let items;
-    if (searchKind === "users") items = await searchUsers(q, 30);
-    else if (searchKind === "playlists") items = await searchPlaylists(q, 30);
-    else items = await searchTracks(q, 30);
+    if (kind === "users") items = await searchUsers(q, SEARCH_LIMIT);
+    else if (kind === "playlists") items = await searchPlaylists(q, SEARCH_LIMIT);
+    else {
+      // Les sources rapides s'affichent dès qu'elles répondent, sur toutes
+      // les plateformes ; les sources lentes complètent ensuite la liste.
+      const opts = { onPartial: (partial) => { if (!finished && partial.length) paint(partial, false); } };
+      items = await searchTracks(q, SEARCH_LIMIT, 0, opts);
+    }
 
-    if (rseq !== routeSeq || sseq !== searchSeq) return;
-    if (!items.length) {
-      out.innerHTML = `<div class="empty"><h2 class="h2">Rien trouvé</h2><p>Essayez un autre terme.</p></div>`;
-      return;
-    }
-    if (searchKind === "tracks") {
-      out.innerHTML = `
-        <div class="rail-head"><h2 class="h2">Titres</h2><span class="mono">${items.length} résultats</span></div>
-        <div class="tracks">
-          <div class="tracks-head"><div>#</div><div>Titre</div><div class="col-album">Genre</div><div>Durée</div></div>
-          ${items.map((t, i) => trackRow(t, i, items)).join("")}
-        </div>`;
-      return;
-    }
-    if (searchKind === "users") {
-      out.innerHTML = `<div class="rail-head"><h2 class="h2">Artistes</h2><span class="mono">${items.length}</span></div>
-        <div class="grid-cards">${items.map(artistCard).join("")}</div>`;
-      return;
-    }
-    out.innerHTML = `<div class="rail-head"><h2 class="h2">Playlists</h2><span class="mono">${items.length}</span></div>
-      <div class="grid-cards">${items.map(playlistCard).join("")}</div>`;
+    finished = true;
+    if (!stillCurrent()) return;
+    paint(items);
   } catch (e) {
-    if (rseq !== routeSeq || sseq !== searchSeq) return;
+    finished = true;
+    if (!stillCurrent()) return;
     lastRenderedQuery = "";
     out.innerHTML = `<div class="empty"><h2 class="h2">Erreur</h2><p>${esc(e.message)}</p></div>`;
   }
@@ -926,7 +1674,7 @@ function viewLibrary() {
     <p class="sub">Titres aimés et playlists locales. Stockés sur cette machine, sans compte.</p>
     <div class="hero-actions" style="margin-top:18px">
       <button class="ghost-btn" data-act="open-downloads">Téléchargements (${S.dlIds?.size || 0})</button>
-      ${window.FLX_NATIVE_APP ? "" : `<button class="ghost-btn" data-act="install-android">Installer sur iPhone</button>`}
+      ${isNative || window.FLX_NATIVE_APP ? "" : `<button class="ghost-btn" data-act="install-android">Installer sur iPhone</button>`}
     </div>
     <div style="height:34px"></div>
 
@@ -941,7 +1689,7 @@ function viewLibrary() {
               .map(
                 (p) => `
             <article class="card" data-local-playlist="${p.id}">
-              <div class="card-art" ${artStyle(p.art)}>
+              <div class="card-art">${artImg(p.art, true)}
                 <span class="card-kind">Locale</span>
                 <button class="card-play" data-act="play-local" data-id="${p.id}" aria-label="Lire depuis le début">
                   <svg viewBox="0 0 24 24"><path d="M8 5.2 19 12 8 18.8z"/></svg>
@@ -963,9 +1711,14 @@ function viewLibrary() {
       </header>
       ${
         liked.length
-          ? `<div class="tracks">
+          ? `${filterBar("favorites", "Rechercher dans les favoris")}
+            <div class="tracks">
               <div class="tracks-head"><div>#</div><div>Titre</div><div class="col-album">Genre</div><div>Durée</div></div>
-              ${liked.map((t, i) => trackRow(t, i, liked)).join("")}
+              ${liked.map((t, i) => trackRow(t, i, liked, { filter: "favorites" })).join("")}
+            </div>
+            <div class="empty filter-empty" data-filter-empty="favorites" hidden>
+              <h2 class="h2">Aucun favori trouvé</h2>
+              <p>Essayez un autre titre ou artiste.</p>
             </div>`
           : `<div class="empty"><h2 class="h2">Rien d'aimé</h2><p>Le cœur dans la barre de lecture remplit cette liste.</p></div>`
       }
@@ -1117,8 +1870,8 @@ async function viewDownloads(seq = routeSeq) {
   const list = rows
     .map(
       (r) => `
-      <div class="dl-row" data-dl-play="${r.id}" data-track="${r.track.id}" data-ctx='[]'>
-        <div class="dl-art" ${artStyle(r.track.artwork)}></div>
+      <div class="dl-row" data-filter-item="downloads" data-filter-text="${esc(`${r.track.title} ${r.track.artist}`)}" data-dl-play="${r.id}" data-track="${r.track.id}" data-ctx='[]'>
+        <div class="dl-art">${artImg(r.track.artwork, true)}</div>
         <div class="dl-main">
           <div class="dl-title">${esc(r.track.title)}</div>
           <div class="dl-sub">${esc(r.track.artist)} · ${fmtBytes(r.bytes)} · ${r.kind === "hls" ? "HLS" : "fichier"}</div>
@@ -1143,7 +1896,12 @@ async function viewDownloads(seq = routeSeq) {
     </div>
     ${
       rows.length
-        ? `<div class="dl-list">${list}</div>`
+        ? `${filterBar("downloads", "Rechercher dans les téléchargements")}
+          <div class="dl-list">${list}</div>
+          <div class="empty filter-empty" data-filter-empty="downloads" hidden>
+            <h2 class="h2">Aucun téléchargement trouvé</h2>
+            <p>Essayez un autre titre ou artiste.</p>
+          </div>`
         : error
           ? `<div class="empty"><h2 class="h2">Stockage indisponible</h2><p>${esc(error.message)}</p></div>`
           : `<div class="empty">
@@ -1308,6 +2066,9 @@ let playToken = 0;
 
 async function playTrack(track, queue, index, opts = {}) {
   if (!track) return;
+  // Le Flow ne joue jamais un titre absent des likes, même si une ancienne
+  // file persistée en contient encore.
+  if (opts.flow && !isFlowQueueTrack(track)) return;
   // Un titre choisi manuellement quitte le Flow ; les enchaînements du Flow
   // passent opts.flow et conservent le mode actif.
   if (!opts.flow && S.flow.active) {
@@ -1348,7 +2109,7 @@ async function playTrack(track, queue, index, opts = {}) {
       if (off) {
         currentStream = { offline: true };
         attachOffline(off);
-        pushRecent(track);
+        pushRecent(track, !!opts.flow);
         return;
       }
     }
@@ -1356,7 +2117,7 @@ async function playTrack(track, queue, index, opts = {}) {
     if (token !== playToken) return;
     currentStream = stream;
     attachStream(stream);
-    pushRecent(track);
+    pushRecent(track, !!opts.flow);
     if (stream.fallback) {
       toast("Titre protégé — lecture via YouTube");
     }
@@ -1492,9 +2253,6 @@ function attachStream(stream) {
 }
 
 function setupMediaSession() {
-  // iOS natif : AVPlayer publie Now Playing et les commandes distantes.
-  // Enregistrer aussi Media Session créerait deux sources de vérité.
-  if (nativePlayer) return;
   if (!("mediaSession" in navigator)) return;
   const t = S.player.current;
   if (!t) return;
@@ -1559,6 +2317,13 @@ async function playNext(auto = false) {
     audio.play().catch(() => {});
     return;
   }
+  // Adaptatif : une découverte écoutée jusqu'au bout remonte son artiste,
+  // une découverte sautée le fait descendre dans les prochaines vagues.
+  if (S.flow.active && S.player.current?.flowSimilar) {
+    const cur = S.player.current;
+    const finished = auto || audio.ended || (cur.duration > 0 && audio.currentTime >= cur.duration - 3);
+    flowFeedback(cur, finished ? "done" : "skip");
+  }
   let idx;
   if (S.player.shuffle) {
     idx = Math.floor(Math.random() * q.length);
@@ -1615,10 +2380,14 @@ function renderPlayer() {
   el.timeTotal.textContent = t ? (t.live ? "DIRECT" : fmt(t.duration)) : "0:00";
 }
 
-function pushRecent(track) {
+function pushRecent(track, fromFlow = false) {
   S.recent = [track.id, ...S.recent.filter((x) => x !== track.id)].slice(0, 30);
   if (!track.live) {
     S.played = [track, ...(S.played || []).filter((x) => !sameId(x.id, track.id))].slice(0, 40);
+    if (fromFlow) {
+      const id = String(track.id);
+      S.flow.seen = [id, ...(S.flow.seen || []).filter((x) => x !== id)].slice(0, 300);
+    }
     flowPreviewCache.at = 0;
   }
   saveSoon();
@@ -1776,17 +2545,6 @@ if (nativePlayer) {
   nativeBridge.volume(S.player.volume);
 }
 
-// Commandes de l'écran verrouillé / écouteurs Bluetooth. La coquille iOS
-// appelle ce point d'entrée pour next/prev/play/pause.
-window.__FLX_REMOTE__ = (cmd) => {
-  try {
-    if (cmd === "next") playNext(false);
-    else if (cmd === "prev") playPrev();
-    else if (cmd === "play") togglePlay(true);
-    else if (cmd === "pause") togglePlay(false);
-  } catch {}
-};
-
 function updateVolumeUi() {
   const v = nativePlayer || nativeActive ? (S.player.muted ? 0 : S.player.volume) : audio.muted ? 0 : audio.volume;
   el.volFill.style.width = Math.round(v * 100) + "%";
@@ -1862,10 +2620,17 @@ function toggleLike(track) {
     S.lib.tracks.splice(i, 1);
     toast("Retiré des titres aimés");
   } else {
-    S.lib.tracks.unshift(t);
+    // Un titre découvert puis aimé devient un like normal : on retire les
+    // marqueurs de découverte pour que la bibliothèque reste propre.
+    const clean = { ...t };
+    delete clean.flowSimilar;
+    delete clean.flowV;
+    delete clean.flowSeed;
+    S.lib.tracks.unshift(clean);
     toast("Ajouté aux titres aimés");
   }
   save();
+  flowPreviewCache.at = 0;
   renderPlayer();
   if (parseHash().parts[0] === "library") viewLibrary();
 }
@@ -1894,7 +2659,7 @@ function addToPlaylist(track) {
       ${S.lib.playlists
         .map(
           (p) => `<div class="row-card" data-add-to="${p.id}" data-track-id="${track.id}">
-            <div class="row-art" ${artStyle(p.art)}></div>
+            <div class="row-art">${artImg(p.art, true)}</div>
             <div class="row-main"><div class="row-title">${esc(p.name)}</div><div class="row-sub">${p.trackIds.length} titres</div></div>
           </div>`
         )
@@ -1976,14 +2741,13 @@ function openInstallGuide() {
 
       <div class="install-note">
         <span>FORMAT</span><code>PWA · plein écran</code>
-        <span>VERSION</span><code>1.5.3 · iOS</code>
+        <span>VERSION</span><code>1.5.4 · iOS</code>
       </div>
       <p class="install-warn"><b>Crédit obligatoire.</b> FLXSL Sound est créé par FlxSl. Toute version modifiée doit être signalée clairement et le crédit FlxSl ne doit jamais être retiré ni masqué.</p>
       <div class="install-made">Made by <b>FLXSL</b></div>
     </div>`
   );
 }
-
 function openQueue() {
   const q = S.player.queue;
   openModal(
@@ -1994,7 +2758,7 @@ function openQueue() {
           ? q
               .map(
                 (t, i) => `<div class="row-card" data-queue="${i}">
-                  <div class="row-art" ${artStyle(t.artwork)}></div>
+                  <div class="row-art">${artImg(t.artwork, true)}</div>
                   <div class="row-main"><div class="row-title">${esc(t.title)}</div><div class="row-sub">${esc(t.artist)}</div></div>
                   <div class="row-meta">${fmt(t.duration)}</div>
                 </div>`
@@ -2232,6 +2996,30 @@ document.addEventListener("click", async (ev) => {
       case "flow-start":
         flowStart();
         return;
+      case "flow-mood": {
+        const moodId = iconBtn.dataset.mood;
+        if (!FLOW_MOODS.some((m) => m.id === moodId)) return;
+        S.flow.mood = moodId;
+        flowPreviewCache = { at: 0, items: [], mood: "" };
+        save();
+        if (S.flow.active) {
+          // Change d'ambiance sans couper la lecture : on garde le titre en
+          // cours et on reconstruit uniquement la suite, reclassée.
+          const keep = Math.max(0, S.player.index);
+          S.player.queue = S.player.queue.slice(0, keep + 1);
+          saveSoon();
+          viewFlow();
+          flowMore()
+            .then(() => {
+              if (S.flow.active && parseHash().parts[0] === "flow") viewFlow();
+            })
+            .catch(() => {});
+        } else {
+          toast("Ambiance " + flowMood().label);
+          viewFlow();
+        }
+        return;
+      }
       case "flow-restart":
         flowStart(true);
         return;
@@ -2474,6 +3262,37 @@ document.addEventListener("click", (ev) => {
   }
 });
 
+// filtres locaux des listes (favoris, téléchargements)
+el.view.addEventListener("input", (ev) => {
+  const input = ev.target.closest?.("[data-filter]");
+  if (input) applyFilter(input);
+});
+
+el.view.addEventListener("click", (ev) => {
+  const clear = ev.target.closest?.("[data-filter-clear]");
+  if (!clear) return;
+  const input = el.view.querySelector(`[data-filter="${clear.dataset.filterClear}"]`);
+  if (!input) return;
+  input.value = "";
+  applyFilter(input);
+  input.focus();
+});
+
+el.view.addEventListener("keydown", (ev) => {
+  const input = ev.target.closest?.("[data-filter]");
+  if (!input) return;
+  if (ev.key === "Escape") {
+    ev.stopPropagation();
+    if (input.value) {
+      input.value = "";
+      applyFilter(input);
+    } else {
+      input.blur();
+    }
+  }
+  if (ev.key === "Enter") ev.preventDefault();
+});
+
 // search
 let searchRecordTimer = 0;
 let searchComposing = false;
@@ -2703,8 +3522,157 @@ tickClock();
 
 // ------------------------------------------------------------------- boot
 
-function boot() {
-  load();
+function corruptText(value) {
+  // U+FFFD vient d'un décodage UTF-8 cassé ; « ?? » d'un ancien passage
+  // par une page de code qui ne connaissait pas le cyrillique.
+  return /\uFFFD|\?{2,}/.test(String(value || ""));
+}
+
+// Séquelle plus discrète : une seule lettre remplacée au milieu d'un mot
+// (« La Qu?te », « B?bezh »). On la répare, sans exclure le titre du Flow :
+// un « ? » isolé peut aussi être légitime (« What?ever »).
+function repairableText(value) {
+  return corruptText(value) || /[a-z0-9]\?[a-z0-9]/i.test(String(value || ""));
+}
+
+function corruptTrack(track) {
+  return !!track && (corruptText(track.title) || corruptText(track.artist) || corruptText(track.flowSeed));
+}
+
+function repairableTrack(track) {
+  return !!track && (repairableText(track.title) || repairableText(track.artist) || repairableText(track.flowSeed));
+}
+
+// Requête de secours pour les vidéos YouTube : le résolveur de flux ne
+// renvoie pas le titre, seule la recherche peut le retrouver par identifiant.
+function repairQuery(track) {
+  return String(track?.title || "")
+    .replace(/\uFFFD+/g, " ")
+    .replace(/[\[\]{}()]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 90);
+}
+
+function usableFreshMetadata(track) {
+  if (!track || !track.title || corruptTrack(track)) return false;
+  return !/^(sans titre|untitled|unknown|unknown title|youtube)$/i.test(String(track.title).trim());
+}
+
+// Les likes russes enregistrés par les anciennes versions ont perdu leur
+// titre et leur artiste. On les récupère par identifiant, puis on réécrit
+// partout où le morceau apparaît.
+async function repairCorruptedLibrary() {
+  const bad = new Map();
+  const collect = (t) => {
+    if (!t || !t.id || !repairableTrack(t)) return;
+    const key = String(t.id);
+    if (!bad.has(key)) bad.set(key, t);
+  };
+  (S.lib.tracks || []).forEach(collect);
+  (S.recent || []).forEach(collect);
+  (S.played || []).forEach(collect);
+  if (Array.isArray(S.done)) S.done.forEach(collect);
+  else if (S.done && typeof S.done === "object") Object.values(S.done).forEach(collect);
+  (S.player.queue || []).forEach(collect);
+
+  const searchesBefore = (S.searches || []).length;
+  S.searches = (S.searches || []).filter((s) => !corruptText(s));
+  if (S.flow && S.flow.signals && typeof S.flow.signals === "object") {
+    for (const k of Object.keys(S.flow.signals)) if (corruptText(k)) delete S.flow.signals[k];
+  }
+  if (!bad.size) {
+    if ((S.searches || []).length !== searchesBefore) saveSoon();
+    return 0;
+  }
+
+  let fixed = 0;
+  await Promise.all(
+    [...bad.values()].slice(0, 12).map(async (t) => {
+      try {
+        const lookup = String(t.id).startsWith("yt:")
+          ? (async () => {
+              const q = repairQuery(t);
+              if (q.length < 3) return null;
+              const items = await searchTracks(q, 30);
+              return (items || []).find((x) => x && sameId(x.id, t.id)) || null;
+            })()
+          : getTrack(t.id);
+        const fresh = await Promise.race([
+          lookup,
+          new Promise((resolve) => setTimeout(() => resolve(null), 8000)),
+        ]);
+        if (!usableFreshMetadata(fresh)) return;
+        const id = String(t.id);
+        const patch = (x) => {
+          if (!x || String(x.id) !== id) return x;
+          return {
+            ...x,
+            title: repairableText(x.title) ? fresh.title || x.title : x.title,
+            artist: repairableText(x.artist) ? fresh.artist || x.artist : x.artist,
+            artwork: fresh.artwork || x.artwork,
+            duration: fresh.duration || x.duration,
+            permalink: fresh.permalink || x.permalink,
+            genre: fresh.genre || x.genre,
+          };
+        };
+        S.lib.tracks = (S.lib.tracks || []).map(patch);
+        S.recent = (S.recent || []).map(patch);
+        S.played = (S.played || []).map(patch);
+        if (Array.isArray(S.done)) S.done = S.done.map(patch);
+        else if (S.done && typeof S.done === "object") {
+          S.done = Object.fromEntries(Object.entries(S.done).map(([k, v]) => [k, patch(v)]));
+        }
+        S.player.queue = (S.player.queue || []).map(patch);
+        if (S.player.current) S.player.current = patch(S.player.current);
+        fixed += 1;
+      } catch {}
+    })
+  );
+  if (fixed) save();
+  else if ((S.searches || []).length !== searchesBefore) saveSoon();
+  return fixed;
+}
+
+function sanitizeFlowQueue() {
+  if (!S.flow.active) return;
+  const liked = flowOrderedLikes();
+  const ids = new Set(liked.map((t) => String(t.id)));
+  if (!liked.length) {
+    S.flow.active = false;
+    S.player.queue = [];
+    S.player.current = null;
+    S.player.index = 0;
+    saveSoon();
+    return;
+  }
+  const queue = S.player.queue || [];
+  const ok = (t) => t && !corruptTrack(t) && (ids.has(String(t.id)) || (!!t.flowSimilar && t.flowV === 2));
+  const current = S.player.current && ok(S.player.current) ? S.player.current : queue.find(ok) || liked[0];
+
+  // On garde les découvertes déjà en file, mais on retire l'ancien remplissage
+  // de likes (deux likes pour un voisin) pour laisser la découverte dominer.
+  const upcoming = queue.slice(S.player.index + 1).filter(ok);
+  const sims = upcoming.filter((t) => t.flowSimilar);
+  const likes = upcoming.filter((t) => !t.flowSimilar);
+  const keep = sims.length >= likes.length ? upcoming : sims.slice(0, 15);
+  const next = [current, ...keep.filter((t) => !sameId(t.id, current.id))];
+
+  const changed = next.length !== queue.length || next.some((t, i) => !sameId(t.id, queue[i]?.id));
+  S.player.queue = next;
+  S.player.index = 0;
+  S.player.current = current;
+  if (changed) saveSoon();
+  flowMore().catch(() => {});
+}
+
+async function boot() {
+  // Android lit son état local immédiatement : aucun aller-retour réseau ne
+  // doit retarder le premier écran. Sur PC, l'état serveur reste prioritaire.
+  if (isNative) load();
+  else await loadPersisted();
+
+  sanitizeFlowQueue();
   S.dlIds = window.FLXDL ? FLXDL.ids : new Set();
   if (window.FLXDL) {
     FLXDL.init().then((set) => {
@@ -2729,10 +3697,42 @@ function boot() {
     S.player.current = last;
   }
 
+  if (!isNative) {
+    // Réparation courte côté PC : les anciens titres cyrilliques ont été
+    // enregistrés avec des « ? ». On attend au plus 5 s, la suite continue
+    // en fond. Sur Android, elle passe après le premier écran.
+    await Promise.race([
+      repairCorruptedLibrary().catch(() => 0),
+      new Promise((resolve) => setTimeout(resolve, 5000)),
+    ]);
+  }
+
   route();
   setTimeout(applyWall, 100);
+
+  if (isNative) {
+    // La réparation ne rafraîchit que les vues où elle est visible.
+    setTimeout(() => {
+      repairCorruptedLibrary()
+        .then((fixed) => {
+          if (!fixed) return;
+          renderRailPlaylists();
+          const head = parseHash().parts[0];
+          if (head === "library" || head === "downloads" || head === "local") route();
+        })
+        .catch(() => {});
+    }, 1500);
+  }
 }
 
-window.addEventListener("beforeunload", save);
+window.addEventListener("beforeunload", () => {
+  save();
+  if (isNative) return;
+  try {
+    // sendBeacon plafonne à 64 Ko : au-delà, le PUT différé de save() fait foi.
+    const payload = snapshot();
+    if (payload.length < 60000) navigator.sendBeacon("/api/state", payload);
+  } catch {}
+});
 boot();
-window.__FLX = { S, applyWall, save, applyUi, route, togglePlay, playNext, playPrev, toast, hls: () => hls, audio };
+window.__FLX = { S, applyWall, save, applyUi, route, togglePlay, playNext, playPrev, toast, flowMore, flowSimilarPool, flowStart, hls: () => hls, audio };

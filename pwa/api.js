@@ -9,8 +9,8 @@
   const FLX_YT_DIRECT =
     !isNative && typeof window !== "undefined" && !!window.FLX_YT_DIRECT;
   // Coquille iOS native : le schéma flxsl:// sert /api sur l'appareil, donc
-  // SoundCloud passe par /api/sc (sans relais public). La PWA, elle, interroge
-  // api-v2 directement via un transport CORS de secours.
+  // SoundCloud passe par /api/sc (sans relais public). La PWA, elle, passe par
+  // le relais FLXSL, avec un transport CORS public en secours.
   const FLX_NATIVE_APP =
     typeof window !== "undefined" && !!window.FLX_NATIVE_APP;
   const SC_DIRECT =
@@ -20,7 +20,6 @@
   // relais natif ; côté PWA, il sert de valeur initiale et peut être remplacé
   // par window.FLX_SC_CLIENT_ID dans config.js.
   const SC_FALLBACK_ID = "ZQwbK1JR6Svs9xsJzQ0oDqiegz0A2U8d";
-  const ART = (u, size = "t500x500") => (u ? u.replace("-large.", `-${size}.`) : null);
 
   // iOS / PWA : le relais FLXSL remplace le backend local du poste. Le pont
   // natif iOS (schéma flxsl://) laisse la base vide et sert /api lui-même.
@@ -30,6 +29,54 @@
       : "";
   const apiUrl = (path) =>
     API_BASE && String(path).startsWith("/api/") ? API_BASE + path : path;
+  const ART = (u, size = "t500x500") => (u ? u.replace("-large.", `-${size}.`) : null);
+
+  // Le pont Java historique est synchrone : il bloque le thread JavaScript
+  // pendant tout l'échange réseau, ce qui fige la saisie et le rendu. Les
+  // méthodes *Async rendent la main immédiatement et déposent leur résultat
+  // ici. Si elles manquent (ancienne APK), on retombe sur le pont synchrone.
+  const nativePending = new Map();
+  let nativeSeq = 0;
+
+  if (typeof window !== "undefined") {
+    window.__flxNativeResult = (id, txt) => {
+      const key = String(id);
+      const job = nativePending.get(key);
+      if (!job) return;
+      nativePending.delete(key);
+      clearTimeout(job.timer);
+      let data;
+      try {
+        data = JSON.parse(txt);
+      } catch (e) {
+        job.reject(e);
+        return;
+      }
+      if (data && data.__error) job.reject(new Error(data.__error));
+      else job.resolve(data);
+    };
+  }
+
+  function nativeCall(method, args, timeout = 20000) {
+    const fn = native && native[method];
+    if (typeof fn !== "function") return Promise.reject(new Error("pont " + method + " absent"));
+    return new Promise((resolve, reject) => {
+      const id = "n" + ++nativeSeq;
+      const timer = setTimeout(() => {
+        if (!nativePending.has(id)) return;
+        nativePending.delete(id);
+        reject(new Error("délai dépassé"));
+      }, timeout);
+      nativePending.set(id, { resolve, reject, timer });
+      try {
+        fn.apply(native, [...args, id]);
+      } catch (e) {
+        clearTimeout(timer);
+        nativePending.delete(id);
+        reject(e);
+      }
+    });
+  }
 
   // SoundCloud sert désormais les titres sous licence en HLS chiffré (DRM).
   // Aucun de ces flux n'est lisible sans licence : on les détecte pour ne pas
@@ -110,6 +157,7 @@
   const ytResolved = new Map();
   const YT_HOSTS = [
     "https://yt.chocolatemoo53.com",
+    "https://invidious.f5.si",
   ];
 
   function isYtId(id) {
@@ -170,9 +218,11 @@
 
   // Certaines API publiques (ccMixter) n'envoient pas d'en-tête CORS.
   // Desktop passe par /api/proxy ; Android par le pont Java ; la coquille iOS
-  // par /api/proxy (schéma local) ; la PWA par un transport public de secours.
+  // par /api/proxy (schéma local). La PWA passe par Jina Reader (CORS ouvert),
+  // qui renvoie le JSON en texte brut après un en-tête de quelques lignes.
   async function proxiedJson(url, timeout = 9000) {
     if (isNative) {
+      if (native.httpAsync) return await nativeCall("httpAsync", [url], timeout + 2000);
       if (!native.http) throw new Error("pont http absent");
       const txt = native.http(url);
       const j = JSON.parse(txt);
@@ -184,18 +234,19 @@
     }
     if (Date.now() < ccDownUntil) throw new Error("ccMixter indisponible dans la PWA");
     try {
-      return await proxyFetchJson(url, 8000, false);
+      return await jinaFetchJson(url, Math.min(14000, Math.max(8000, timeout + 2000)));
     } catch (e) {
-      ccDownUntil = Date.now() + 60 * 60_000;
+      ccDownUntil = Date.now() + 15 * 60_000;
       markDown("flxsl.cc.downUntil", ccDownUntil);
       throw e;
     }
   }
 
   // ------------------------------------------------- SoundCloud (PWA only)
-  // api-v2 n'envoie aucun en-tête CORS. La PWA essaie deux relais publics
-  // (Corsfix puis AllOrigins) et mémorise celui qui répond. L'application
-  // native n'utilise jamais ce chemin : son schéma flxsl:// sert /api/sc.
+  // api-v2 n'envoie aucun en-tête CORS. La PWA passe d'abord par le relais
+  // FLXSL (routes /api/sc et /api/resolve) ; s'il ne répond pas (relais
+  // absent ou défi Cloudflare), elle interroge api-v2 via Jina Reader puis,
+  // en dernier recours, deux proxys CORS publics.
   const SC_PROXIES = [
     { id: "corsfix", wrap: (u) => "https://proxy.corsfix.com/?" + u },
     {
@@ -203,11 +254,7 @@
       wrap: (u) => "https://api.allorigins.win/raw?url=" + encodeURIComponent(u),
     },
   ];
-  let scProxy = null;
-  let scClientIdAt = 0;
-  // Les relais publics refusent ou limitent certains domaines (GitHub Pages
-  // n'est pas enregistré chez Corsfix). Après un échec, on coupe les appels
-  // pendant quelques minutes au lieu de faire attendre chaque recherche.
+  let scProxy = "jina";
   let scDownUntil = 0;
   let ccDownUntil = 0;
   try {
@@ -220,20 +267,58 @@
     } catch {}
   }
 
+  // Jina Reader renvoie le JSON en texte brut après un en-tête de quelques
+  // lignes et répond avec l'en-tête CORS de l'origine appelante. Le JSON peut
+  // être un objet (SoundCloud) ou un tableau (ccMixter).
+  function parseReaderJson(text) {
+    const iObj = text.indexOf("{");
+    const iArr = text.indexOf("[");
+    const start = iObj < 0 ? iArr : iArr < 0 ? iObj : Math.min(iObj, iArr);
+    const end = Math.max(text.lastIndexOf("}"), text.lastIndexOf("]"));
+    if (start < 0 || end <= start) throw new Error("réponse Jina illisible");
+    return JSON.parse(text.slice(start, end + 1));
+  }
+
+  async function jinaFetchJson(target, timeout = 14000) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeout);
+    try {
+      const r = await fetch("https://r.jina.ai/" + target, {
+        signal: ctl.signal,
+        credentials: "omit",
+      });
+      if (!r.ok) throw new Error("Jina " + r.status);
+      const text = await r.text();
+      const j = parseReaderJson(text);
+      if (!j || typeof j !== "object") throw new Error("réponse Jina vide");
+      return j;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function proxyFetchJson(target, timeout = 6500, markSc = true) {
     if (markSc && Date.now() < scDownUntil) {
       throw new Error("relais SoundCloud indisponible");
     }
-    const order = scProxy
-      ? [
-          ...SC_PROXIES.filter((p) => p.id === scProxy),
-          ...SC_PROXIES.filter((p) => p.id !== scProxy),
-        ]
-      : SC_PROXIES;
     let last = null;
+    try {
+      const j = await jinaFetchJson(target, Math.min(14000, Math.max(timeout, 9000)));
+      scProxy = "jina";
+      return j;
+    } catch (e) {
+      last = e;
+    }
+    const order =
+      scProxy && scProxy !== "jina"
+        ? [
+            ...SC_PROXIES.filter((p) => p.id === scProxy),
+            ...SC_PROXIES.filter((p) => p.id !== scProxy),
+          ]
+        : SC_PROXIES;
     for (const p of order) {
       try {
-        const j = await getJson(p.wrap(target), timeout);
+        const j = await getJson(p.wrap(target), 3500);
         if (!j || typeof j !== "object") throw new Error("réponse vide");
         scProxy = p.id;
         return j;
@@ -242,7 +327,7 @@
       }
     }
     if (markSc) {
-      scDownUntil = Date.now() + 60 * 60_000;
+      scDownUntil = Date.now() + 5 * 60_000;
       markDown("flxsl.sc.downUntil", scDownUntil);
     }
     throw last || new Error("relais public indisponible");
@@ -257,7 +342,6 @@
   }
 
   async function scGet(path, params = {}, timeout = 25000) {
-    if (!scClientIdAt) scClientIdAt = Date.now();
     const url = new URL(SC_API + path);
     for (const [k, v] of Object.entries(params)) {
       if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
@@ -922,6 +1006,7 @@
   }
 
   async function ovJson(url, timeout) {
+    if (isNative && native.openverseAsync) return await nativeCall("openverseAsync", [url], (timeout || 9000) + 2000);
     if (isNative && native.openverse) {
       const txt = native.openverse(url);
       const j = JSON.parse(txt);
@@ -1386,7 +1471,7 @@
         .toLowerCase()
         .normalize("NFD")
         .replace(/[\u0300-\u036f]/g, "");
-    const tokens = norm(q).split(/[^a-z0-9]+/).filter((t) => t.length > 1);
+    const tokens = norm(q).split(/[^a-z0-9\u0400-\u04ff]+/).filter((t) => t.length > 1);
     const generic = /^(radio|live|direct|stream|musique|music|station)$/i.test(String(q || "").trim());
     const scored = list
       .map((ch) => {
@@ -1685,7 +1770,7 @@
         .replace(/[\u0300-\u036f]/g, "")
         .replace(/\(\s*\d+\s*\)/g, "")
         .replace(/\b(official|video|audio|lyrics?|clip|hd|hq|feat|ft|remaster(ed)?)\b/g, "")
-        .replace(/[^a-z0-9]/g, "")
+        .replace(/[^a-z0-9\u0400-\u04ff]/g, "")
         .slice(0, 48);
     return norm(t.title) + ":" + Math.round((Number(t.duration) || 0) / 10);
   }
@@ -1728,6 +1813,7 @@
   async function raw(path, params) {
     params = params || {};
     if (isNative) {
+      if (native.apiAsync) return await nativeCall("apiAsync", [path, JSON.stringify(params)], 20000);
       const txt = native.api(path, JSON.stringify(params));
       const j = JSON.parse(txt);
       if (j && j.__error) throw new Error(j.__error);
@@ -1735,10 +1821,16 @@
     }
     if (SC_DIRECT) return scGet(path, params);
     const qs = new URLSearchParams(Object.assign({ path }, params));
-    const r = await fetch(apiUrl("/api/sc?" + qs.toString()));
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.error || "Erreur réseau");
-    return j;
+    try {
+      const r = await fetch(apiUrl("/api/sc?" + qs.toString()));
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || "Erreur réseau");
+      return j;
+    } catch (e) {
+      // PWA : relais FLXSL indisponible, on retente via les transports publics.
+      if (!API_BASE || FLX_NATIVE_APP) throw e;
+      return scGet(path, params);
+    }
   }
 
   async function resolveStream(id, fresh = false, meta = null) {
@@ -1754,16 +1846,28 @@
     if (isCuratedId(id)) return curatedResolve(id);
     if (SC_DIRECT) return scResolveDirect(id);
     if (isNative) {
-      const j = JSON.parse(native.resolve(String(id)));
-      if (j && j.__error) throw new Error(j.__error);
-      if (j && (j.hls || j.progressive || j.encrypted)) return j;
+      if (native.resolveAsync) {
+        const j = await nativeCall("resolveAsync", [String(id)], 25000);
+        if (j && j.__error) throw new Error(j.__error);
+        if (j && (j.hls || j.progressive || j.encrypted)) return j;
+      } else {
+        const j = JSON.parse(native.resolve(String(id)));
+        if (j && j.__error) throw new Error(j.__error);
+        if (j && (j.hls || j.progressive || j.encrypted)) return j;
+      }
     }
     const qs = new URLSearchParams({ id: String(id) });
     if (fresh) qs.set("fresh", "1");
-    const r = await fetch(apiUrl("/api/resolve?" + qs.toString()));
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.error || "Flux indisponible");
-    return j;
+    try {
+      const r = await fetch(apiUrl("/api/resolve?" + qs.toString()));
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || "Flux indisponible");
+      return j;
+    } catch (e) {
+      // PWA : relais FLXSL indisponible, on retente via les transports publics.
+      if (!API_BASE || FLX_NATIVE_APP) throw e;
+      return scResolveDirect(id);
+    }
   }
 
   function normWords(s) {
@@ -1771,7 +1875,7 @@
       .toLowerCase()
       .normalize("NFD")
       .replace(/[\u0300-\u036f]/g, "")
-      .replace(/[^a-z0-9]+/g, " ")
+      .replace(/[^a-z0-9\u0400-\u04ff]+/g, " ")
       .trim();
   }
 
@@ -1866,6 +1970,11 @@
     throw primaryError || new Error("Aucun flux");
   }
 
+  // Résultat complet d'une recherche, gardé brièvement : supprimer puis
+  // retaper un caractère ne relance pas tout le catalogue.
+  const searchCache = new Map();
+  const SEARCH_TTL = 90000;
+
   const api = {
     isNative,
     normalizeTrack,
@@ -1873,8 +1982,15 @@
     normalizePlaylist,
     resolveStream,
     resolvePlayable,
-    async searchTracks(q, limit = 30, offset = 0) {
+    async searchTracks(q, limit = 30, offset = 0, opts = {}) {
       const first = offset === 0;
+      // Sur Android, le fil d'accueil enchaîne plusieurs recherches : on lui
+      // épargne les sources lentes pour afficher des résultats tout de suite.
+      const light = !!opts.light && isNative;
+      const cacheKey = `${textKey(q)}|${limit}|${offset}|${light ? "l" : "f"}`;
+      const cached = searchCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < SEARCH_TTL) return cached.items;
+
       const ytLimit = first ? Math.min(30, limit) : 0;
       const auLimit = first ? Math.min(20, limit) : 0;
       const iaLimit = first ? Math.min(12, limit) : 0;
@@ -1885,40 +2001,97 @@
       const fmLimit = first ? Math.min(12, limit) : 0;
       const rbLimit = first ? 8 : 0;
       const liveLimit = first ? 6 : 0;
-      const [sc, yt, au, ia, ht, ov, wm, cc, fm, rb, live] = await Promise.all([
-        raw("/search/tracks", { q, limit, offset })
-          .then((j) => (j.collection || []).map(normalizeTrack).filter(playableFull))
-          .catch(() => []),
+
+      // Sources rapides : le premier lot s'affiche sans attendre les autres.
+      const core = [
+        withTimeout(
+          raw("/search/tracks", { q, limit, offset })
+            .then((j) => (j.collection || []).map(normalizeTrack).filter(playableFull))
+            .catch(() => []),
+          isNative ? 6500 : 30000,
+          []
+        ),
         ytLimit
-          ? withTimeout(ytSearch(q, ytLimit), isNative ? 7000 : 11000, [])
+          ? withTimeout(ytSearch(q, ytLimit), isNative ? 5500 : 14000, [])
           : Promise.resolve([]),
         auLimit
-          ? withTimeout(audiusSearch(q, auLimit), isNative ? 6500 : 9000, [])
+          ? withTimeout(audiusSearch(q, auLimit), isNative ? 5000 : 9000, [])
           : Promise.resolve([]),
         iaLimit
-          ? withTimeout(iaSearch(q, iaLimit), isNative ? 9000 : 12000, [])
+          ? withTimeout(iaSearch(q, iaLimit), isNative ? 5500 : 12000, [])
           : Promise.resolve([]),
-        htLimit
-          ? withTimeout(htSearch(q, htLimit), isNative ? 9000 : 12000, [])
-          : Promise.resolve([]),
-        ovLimit
-          ? withTimeout(ovSearch(q, ovLimit), isNative ? 8000 : 10000, [])
-          : Promise.resolve([]),
-        wmLimit
-          ? withTimeout(wmSearch(q, wmLimit), isNative ? 8000 : 10000, [])
-          : Promise.resolve([]),
-        ccLimit
-          ? withTimeout(ccSearch(q, ccLimit), isNative ? 9000 : 12000, [])
-          : Promise.resolve([]),
-        fmLimit
-          ? withTimeout(fmSearch(q, fmLimit), isNative ? 9000 : 12000, [])
-          : Promise.resolve([]),
-        rbLimit
-          ? withTimeout(rbSearch(q, rbLimit), isNative ? 8000 : 10000, [])
-          : Promise.resolve([]),
-        liveLimit ? Promise.resolve(curatedSearch(q, liveLimit)) : Promise.resolve([]),
-      ]);
-      return mergeTracks([sc, yt, au, ia, ht, ov, wm, cc, fm, rb, live], limit);
+      ];
+
+      // Sources longues : elles complètent la liste si elles répondent à temps.
+      const extra = light
+        ? []
+        : [
+            htLimit ? withTimeout(htSearch(q, htLimit), 6000, []) : Promise.resolve([]),
+            ovLimit ? withTimeout(ovSearch(q, ovLimit), 6000, []) : Promise.resolve([]),
+            wmLimit ? withTimeout(wmSearch(q, wmLimit), 6000, []) : Promise.resolve([]),
+            ccLimit ? withTimeout(ccSearch(q, ccLimit), 6000, []) : Promise.resolve([]),
+            fmLimit ? withTimeout(fmSearch(q, fmLimit), 6000, []) : Promise.resolve([]),
+            rbLimit ? withTimeout(rbSearch(q, rbLimit), 6000, []) : Promise.resolve([]),
+            liveLimit ? Promise.resolve(curatedSearch(q, liveLimit)) : Promise.resolve([]),
+          ];
+
+      // Affiche chaque source rapide dès qu'elle répond, sans attendre la
+      // plus lente : la première liste apparaît souvent sous la seconde.
+      const coreValues = [];
+      let partialTimer = 0;
+      let partialAt = 0;
+      let finished = false;
+      const emitPartial = () => {
+        if (finished || typeof opts.onPartial !== "function" || partialTimer) return;
+        partialTimer = setTimeout(() => {
+          partialTimer = 0;
+          if (finished) return;
+          const ready = coreValues.filter((v) => Array.isArray(v) && v.length);
+          if (!ready.length) return;
+          const merged = mergeTracks(ready, limit);
+          if (!merged.length) return;
+          partialAt = Date.now();
+          try {
+            opts.onPartial(merged);
+          } catch {}
+        }, 120);
+      };
+
+      const corePromise = Promise.all(
+        core.map((p, i) =>
+          p.then((v) => {
+            coreValues[i] = v || [];
+            emitPartial();
+            return coreValues[i];
+          })
+        )
+      );
+      const extraPromise = Promise.all(extra);
+
+      const coreItems = await corePromise;
+      if (extra.length && typeof opts.onPartial === "function" && !partialAt) {
+        const merged = mergeTracks(coreItems, limit);
+        if (merged.length) {
+          partialAt = Date.now();
+          try {
+            opts.onPartial(merged);
+          } catch {}
+        }
+      }
+      const extraItems = await extraPromise;
+      const items = mergeTracks([...coreItems, ...extraItems], limit);
+
+      // Plus aucun partiel après la liste finale : un timer encore en vol
+      // réintroduirait « Autres sources en cours… » après coup.
+      finished = true;
+      clearTimeout(partialTimer);
+      partialTimer = 0;
+
+      if (first) {
+        searchCache.set(cacheKey, { at: Date.now(), items });
+        while (searchCache.size > 40) searchCache.delete(searchCache.keys().next().value);
+      }
+      return items;
     },
     async searchUsers(q, limit = 30, offset = 0) {
       const j = await raw("/search/users", { q, limit, offset });
@@ -1971,59 +2144,203 @@
     async getPlaylist(id) {
       return normalizePlaylist(await raw("/playlists/" + id));
     },
-    async related(id) {
-      if (
-        isYtId(id) ||
-        isAuId(id) ||
-        isIaId(id) ||
-        isHtId(id) ||
-        isOvId(id) ||
-        isWmId(id) ||
-        isCcId(id) ||
-        isFmId(id)
-      ) {
-        const t = await api.getTrack(id).catch(() => null);
-        if (!t) return [];
-        const items = await api.searchTracks(t.artist + " " + t.title, 20);
-        return items.filter((x) => String(x.id) !== String(id) && !x.live).slice(0, 12);
-      }
+    async related(id, opts = {}) {
       if (isRbId(id) || isCuratedId(id)) return [];
-      const t = await raw("/tracks/" + id);
-      const q = t.genre || (t.user && t.user.username) || "";
+      let t = null;
+      if (isYtId(id) || isAuId(id) || isIaId(id) || isHtId(id) || isOvId(id) || isWmId(id) || isCcId(id) || isFmId(id)) {
+        t = await api.getTrack(id).catch(() => null);
+      } else {
+        t = normalizeTrack(await raw("/tracks/" + id).catch(() => null));
+      }
+      if (!t) return [];
+      // Le genre rapproche vraiment ; le titre exact ramène des covers et la
+      // même piste hébergée sur un autre fournisseur.
+      const genre = genreList(t)[0] || "";
+      const q = genre || String(t.artist || "").trim();
       if (!q) return [];
-      const j = await raw("/search/tracks", { q, limit: 20 });
-      return (j.collection || [])
-        .map(normalizeTrack)
-        .filter((x) => playableFull(x) && String(x.id) !== String(id))
+      const items = await api.searchTracks(q, 20, 0, opts);
+      return items
+        .filter((x) => x && !x.live && String(x.id) !== String(id) && !sameSong(t, x))
         .slice(0, 12);
     },
   };
 
-  // Aucune sélection éditoriale : le fil se construit uniquement à partir
-  // des recherches, des écoutes et des titres aimés de la personne.
+  // ------------------------------------------------------------ affinité Flow
+  // Le Flow ne nourrit ses rails qu'avec les titres aimés. Ces helpers
+  // normalisent le texte, isolent les vrais genres et pondèrent les voisins.
+
+  const PROVIDER_GENRES = new Set([
+    "youtube",
+    "soundcloud",
+    "audius",
+    "jamendo",
+    "archive",
+    "internet archive",
+    "hearthis",
+    "openverse",
+    "wikimedia commons",
+    "ccmixter",
+    "fma",
+    "free music archive",
+    "radio",
+    "somafm",
+    "nts",
+    "radio france",
+    "radio paradise",
+    "radio swiss",
+    "kexp",
+    "—",
+  ]);
+
+  function textKey(s) {
+    return String(s || "")
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "");
+  }
+
+  function keywordStartsWord(hay, keyword) {
+    const key = textKey(keyword);
+    if (!key) return false;
+    const safe = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp("(^|[^a-z0-9\u0400-\u04ff])" + safe).test(hay);
+  }
+
+  function genreList(t) {
+    return String((t && t.genre) || "")
+      .split(/\s*[,/|]\s*/)
+      .map((g) => g.trim())
+      .filter((g) => g && !PROVIDER_GENRES.has(textKey(g)));
+  }
+
+  function sameSong(a, b) {
+    return textKey(a && a.title) === textKey(b && b.title) && textKey(a && a.artist) === textKey(b && b.artist);
+  }
+
+  function tasteScore(t, ctx) {
+    let score = 0;
+    const artist = textKey(t.artist);
+    const genre = textKey(t.genre);
+    const title = textKey(t.title);
+    if (artist && ctx.artists.has(artist)) score += 6;
+    for (const g of ctx.genres) {
+      if (g && genre.includes(g)) score += 2;
+    }
+    if (ctx.mood) {
+      const hay = artist + " " + genre + " " + title;
+      for (const k of ctx.mood.keywords) {
+        if (keywordStartsWord(hay, k)) score += 3;
+      }
+    }
+    if (/\b(karaoke|tribute|backing track)\b/.test(title) && !ctx.artists.has(artist)) score -= 5;
+    return score;
+  }
+
+  // Aucune sélection éditoriale : le Flow se construit uniquement à partir des
+  // titres aimés, classés par ambiance. Hors Flow, le fil accepte les
+  // recherches classiques (accueil).
   api.personalFeed = async function (seeds) {
     seeds = seeds || {};
     const queries = [...new Set((seeds.queries || []).map((q) => String(q || "").trim()).filter((q) => q.length > 1))].slice(0, 4);
-    const artists = [...new Set((seeds.artists || []).map((x) => String(x || "")).filter(Boolean))].slice(0, 2);
+    const artistIds = [...new Set((seeds.artistIds || seeds.artists || []).map((x) => String(x || "")).filter(Boolean))].slice(0, 2);
+    const likes = (Array.isArray(seeds.likes) ? seeds.likes : []).filter((t) => t && t.id && !t.live);
+    const genres = [...new Set((seeds.genres || []).map((g) => String(g || "").trim()).filter(Boolean))].slice(0, 4);
+    const mood = seeds.mood && Array.isArray(seeds.mood.keywords) && seeds.mood.keywords.length ? seeds.mood : null;
     const exclude = new Set((seeds.exclude || []).map((x) => String(x)));
     const rails = [];
 
-    const searches = await Promise.allSettled(queries.map((q) => api.searchTracks(q, 24)));
-    searches.forEach((r, i) => {
-      if (r.status !== "fulfilled") return;
-      const items = r.value.filter((t) => !exclude.has(String(t.id))).slice(0, 16);
-      items.forEach((t) => exclude.add(String(t.id)));
-      if (items.length) rails.push({ id: "search-" + i, title: "Selon vos recherches", subtitle: queries[i], items });
-    });
+    const ctx = {
+      artists: new Set(likes.map((t) => textKey(t.artist)).filter(Boolean)),
+      genres: genres.map(textKey),
+      mood,
+    };
 
-    const artistResults = await Promise.allSettled(artists.map((id) => api.getArtist(id)));
+    const pushRail = (id, title, subtitle, items, limit = 16, strict = false) => {
+      const local = new Set();
+      const kept = (items || [])
+        .filter((t) => {
+          if (!t || !t.id || t.live) return false;
+          const key = String(t.id);
+          if (exclude.has(key) || local.has(key)) return false;
+          local.add(key);
+          return true;
+        })
+        .map((t) => ({ t, score: tasteScore(t, ctx) }))
+        .filter((x) => !strict || x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, limit)
+        .map((x) => x.t);
+      kept.forEach((t) => exclude.add(String(t.id)));
+      if (kept.length) rails.push({ id, title, subtitle, items: kept });
+    };
+
+    // Sur Android, le fil enchaîne plusieurs recherches : chaque appel est
+    // allégé (sources rapides uniquement) et tout part en parallèle au lieu
+    // d'attendre chaque étape. L'ordre des rails reste identique.
+    const fastFeed = isNative;
+    const maxQueries = fastFeed ? 3 : 4;
+
+    // 1. Même artiste que les likes : le voisin le plus sûr.
+    // 2. Titres voisins des likes : même genre, même texture.
+    // 3. Ambiance : les mots-clés de l'humeur croisés avec les styles aimés.
+    // 4. Styles aimés, sans ambiance forcée. Puis recherches explicites.
+    const anchors = likes.slice(0, 2);
+    const derived = [];
+    if (mood) {
+      const words = mood.keywords.slice(0, 2);
+      for (const g of genres.slice(0, 2)) {
+        for (const w of words) derived.push(w + " " + g);
+      }
+      if (!derived.length) for (const w of words) derived.push(w + " music");
+    }
+    for (const g of genres) derived.push(g);
+    if (!derived.length && likes.length) {
+      for (const name of (seeds.artistNames || []).slice(0, 2)) derived.push(String(name));
+    }
+    const derivedQueries = [...new Set(derived.map((q) => q.trim()).filter((q) => q.length > 1))].slice(0, maxQueries);
+    const extraQueries = queries
+      .filter((q) => !derivedQueries.some((f) => textKey(f) === textKey(q)))
+      .slice(0, fastFeed ? 2 : 4);
+
+    const [artistResults, relatedResults, derivedResults, extraResults] = await Promise.all([
+      Promise.allSettled(artistIds.map((id) => api.getArtist(id))),
+      Promise.allSettled(anchors.map((t) => api.related(t.id, { light: fastFeed }))),
+      Promise.allSettled(derivedQueries.map((q) => api.searchTracks(q, 24, 0, { light: fastFeed }))),
+      Promise.allSettled(extraQueries.map((q) => api.searchTracks(q, 24, 0, { light: fastFeed }))),
+    ]);
+
     artistResults.forEach((r, i) => {
       if (r.status !== "fulfilled") return;
-      const items = (r.value.tracks || []).filter((t) => !exclude.has(String(t.id))).slice(0, 16);
-      items.forEach((t) => exclude.add(String(t.id)));
-      if (items.length) {
-        rails.push({ id: "artist-" + i, title: "Plus de " + r.value.title, subtitle: "Artiste écouté", items });
-      }
+      pushRail("artist-" + i, "Plus de " + (r.value.title || "cet artiste"), likes.length ? "Artiste aimé" : "Artiste écouté", r.value.tracks || []);
+    });
+
+    relatedResults.forEach((r, i) => {
+      if (r.status !== "fulfilled") return;
+      const a = anchors[i];
+      pushRail("related-" + i, "Dans le sillage de " + (a.title || "vos likes"), a.artist || "Titres voisins", r.value || []);
+    });
+
+    const derivedValues = derivedResults.map((r) => (r.status === "fulfilled" ? r.value : []));
+    const addDerived = (strict) => {
+      derivedValues.forEach((items, i) => {
+        pushRail(
+          "derived-" + i,
+          mood ? "Ambiance " + mood.label : likes.length ? "Autour de vos likes" : "Selon vos recherches",
+          derivedQueries[i],
+          items,
+          16,
+          strict
+        );
+      });
+    };
+    const beforeDerived = rails.length;
+    addDerived(!!mood);
+    // Aucun résultat ne porte les mots-clés : mieux vaut du proche que rien.
+    if (mood && rails.length === beforeDerived) addDerived(false);
+
+    extraResults.forEach((r, i) => {
+      if (r.status !== "fulfilled") return;
+      pushRail("search-" + i, "Selon vos recherches", extraQueries[i], r.value);
     });
 
     return { rails };
