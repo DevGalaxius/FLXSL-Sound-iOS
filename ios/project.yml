@@ -28,6 +28,9 @@ targets:
           - "web"
           - "web/**"
           - "Info.plist"
+      - path: FLXSLSound/web
+        type: folder
+        buildPhase: resources
     settings:
       base:
         PRODUCT_NAME: FLXSLSound
@@ -39,26 +42,5 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_STYLE: Automatic
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        ENABLE_USER_SCRIPT_SANDBOXING: NO
         SWIFT_OPTIMIZATION_LEVEL: "-O"
         SWIFT_EMIT_LOC_STRINGS: NO
-    postBuildScripts:
-      - name: Stage web assets
-        basedOnDependencyAnalysis: false
-        script: |
-          set -e
-          SRC="$SRCROOT/FLXSLSound/web"
-          DEST="$CONTENTS_FOLDER_PATH/web"
-          if [ ! -f "$SRC/index.html" ]; then
-            echo "error: web assets missing at $SRC" >&2
-            exit 1
-          fi
-          rm -rf "$DEST"
-          mkdir -p "$DEST"
-          cp -R "$SRC/." "$DEST/"
-          # Same edge-to-edge layout as the Android shell; viewport-fit=cover
-          # stops WebKit from insetting the page for the safe area.
-          /usr/bin/sed -i '' 's/initial-scale=1,/initial-scale=1, viewport-fit=cover,/' "$DEST/index.html"
-          # iOS WKWebView has no MSE: force every stream through the native
-          # AVPlayer bridge instead of trying hls.js.
-          /usr/bin/sed -i '' 's#<script src="api.js"></script>#<script>if (window.Hls) { Hls.isSupported = function () { return false; }; }</script><script src="api.js"></script>#' "$DEST/index.html"

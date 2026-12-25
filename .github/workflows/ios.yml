@@ -17,9 +17,8 @@ jobs:
 
       - name: Synchroniser l'interface web
         run: |
-          rm -rf ios/FLXSLSound/web
-          mkdir -p ios/FLXSLSound/web
-          cp -R web/. ios/FLXSLSound/web/
+          chmod +x ios/scripts/sync-web.sh
+          ./ios/scripts/sync-web.sh "$PWD/web"
 
       - name: Compiler l'IPA non signé
         run: |

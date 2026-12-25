@@ -1,8 +1,8 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="fr">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=overlays-content" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=overlays-content" />
     <meta name="color-scheme" content="dark" />
     <title>FLXSL Sound</title>
     <link rel="stylesheet" href="app.css" />
@@ -233,7 +233,7 @@
     <div class="modal" id="modal" aria-hidden="true"></div>
 
     <script src="vendor/hls.min.js"></script>
-    <script src="api.js"></script>
+    <script>if (window.Hls) { Hls.isSupported = function () { return false; }; }</script><script src="api.js"></script>
     <script src="offline.js"></script>
     <script src="app.js"></script>
   </body>
