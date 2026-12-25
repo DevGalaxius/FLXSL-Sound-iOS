@@ -2,48 +2,13 @@ name: FLXSLSound
 options:
   bundleIdPrefix: com.flxsl
   deploymentTarget:
-    iOS: "15.0"
+    iOS: "16.0"
   createIntermediateGroups: true
-  groupSortPosition: top
+  xcodeVersion: "16.0"
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
-    MARKETING_VERSION: "1.5.3"
-    CURRENT_PROJECT_VERSION: "1"
-    DEVELOPMENT_TEAM: ""
-    CODE_SIGN_STYLE: Manual
-    CODE_SIGN_IDENTITY: ""
-    CODE_SIGNING_REQUIRED: "NO"
-    CODE_SIGNING_ALLOWED: "NO"
-    ENABLE_BITCODE: "NO"
-    SWIFT_STRICT_CONCURRENCY: minimal
-    VALIDATE_PRODUCT: "NO"
-targets:
-  FLXSLSound:
-    type: application
-    platform: iOS
-    sources:
-      - path: FLXSLSound
-        excludes:
-          - "Info.plist"
-      - path: Web
-        type: folder
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.flxsl.sound.ios
-        PRODUCT_NAME: FLXSLSound
-        INFOPLIST_FILE: FLXSLSound/Info.plist
-        GENERATE_INFOPLIST_FILE: "NO"
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        TARGETED_DEVICE_FAMILY: "1,2"
-        SUPPORTS_MACCATALYST: "NO"
-        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: "NO"
-      configs:
-        Debug:
-          SWIFT_OPTIMIZATION_LEVEL: "-Onone"
-        Release:
-          SWIFT_OPTIMIZATION_LEVEL: "-O"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
 schemes:
   FLXSLSound:
     build:
@@ -53,3 +18,47 @@ schemes:
       config: Debug
     archive:
       config: Release
+targets:
+  FLXSLSound:
+    type: application
+    platform: iOS
+    sources:
+      - path: FLXSLSound
+        excludes:
+          - "web"
+          - "web/**"
+          - "Info.plist"
+    settings:
+      base:
+        PRODUCT_NAME: FLXSLSound
+        PRODUCT_BUNDLE_IDENTIFIER: com.flxsl.sound
+        INFOPLIST_FILE: FLXSLSound/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        MARKETING_VERSION: "1.5.4"
+        CURRENT_PROJECT_VERSION: "11"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        SWIFT_OPTIMIZATION_LEVEL: "-O"
+        SWIFT_EMIT_LOC_STRINGS: NO
+    postBuildScripts:
+      - name: Stage web assets
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          SRC="$SRCROOT/FLXSLSound/web"
+          DEST="$CONTENTS_FOLDER_PATH/web"
+          if [ ! -f "$SRC/index.html" ]; then
+            echo "error: web assets missing at $SRC" >&2
+            exit 1
+          fi
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
+          cp -R "$SRC/." "$DEST/"
+          # Same edge-to-edge layout as the Android shell; viewport-fit=cover
+          # stops WebKit from insetting the page for the safe area.
+          /usr/bin/sed -i '' 's/initial-scale=1,/initial-scale=1, viewport-fit=cover,/' "$DEST/index.html"
+          # iOS WKWebView has no MSE: force every stream through the native
+          # AVPlayer bridge instead of trying hls.js.
+          /usr/bin/sed -i '' 's#<script src="api.js"></script>#<script>if (window.Hls) { Hls.isSupported = function () { return false; }; }</script><script src="api.js"></script>#' "$DEST/index.html"
