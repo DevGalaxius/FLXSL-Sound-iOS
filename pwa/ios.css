@@ -131,6 +131,11 @@ body {
     display: none;
   }
 
+  /* Guide d'installation : FORMAT puis VERSION sur deux lignes lisibles. */
+  .install-note {
+    grid-template-columns: auto 1fr;
+  }
+
   /* Le bouton d'installation iOS ne doit pas être confondu avec un réglage. */
   .install-guide .install-num {
     min-width: 34px;
