@@ -1,0 +1,176 @@
+/* FLXSL Sound — surcouche iOS. Zones sûres, plein écran, confort tactile. */
+
+:root {
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+}
+
+html,
+body {
+  height: 100%;
+  overscroll-behavior: none;
+}
+
+@supports (height: 100dvh) {
+  html,
+  body {
+    height: 100dvh;
+  }
+}
+
+body {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+.view,
+.studio-body,
+.rail-playlists,
+.modal-body {
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Le crédit FLXSL reste visible sur toutes les pages. */
+.credit-mark {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--dim);
+  border: 1px solid var(--line2);
+  border-radius: var(--r);
+  padding: 5px 7px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.credit-mark b {
+  color: var(--tx);
+  font-weight: 500;
+}
+
+/* En plein écran, la barre d'état recouvre le haut : on réserve la zone. */
+.topbar {
+  padding-top: calc(10px + var(--safe-top));
+  padding-left: calc(14px + var(--safe-left));
+  padding-right: calc(14px + var(--safe-right));
+}
+
+.rail {
+  padding-top: calc(22px + var(--safe-top));
+  padding-bottom: calc(16px + var(--safe-bottom));
+}
+
+.player {
+  padding-bottom: var(--safe-bottom);
+  height: calc(var(--player-h) + var(--safe-bottom));
+}
+
+.shell {
+  height: calc(100% - var(--player-h) - var(--safe-bottom));
+}
+
+/* iOS agrandit la page au focus d'un champ sous 16 px. */
+#searchInput,
+.modal input,
+.modal textarea,
+.modal select {
+  font-size: 16px;
+}
+
+@media (max-width: 720px) {
+  :root {
+    --player-h: 126px;
+  }
+
+  .topbar {
+    padding-top: calc(8px + var(--safe-top));
+    padding-left: calc(12px + var(--safe-left));
+    padding-right: calc(12px + var(--safe-right));
+  }
+
+  .player {
+    height: calc(var(--player-h) + var(--safe-bottom));
+    padding-bottom: calc(4px + var(--safe-bottom));
+  }
+
+  .rail {
+    bottom: calc(var(--player-h) + var(--safe-bottom));
+    padding-top: 0;
+    padding-bottom: 0;
+    padding-left: var(--safe-left);
+    padding-right: var(--safe-right);
+  }
+
+  .shell {
+    height: calc(100% - var(--player-h) - var(--tab-h) - var(--safe-bottom));
+  }
+
+  .view {
+    padding-left: calc(var(--pad) + var(--safe-left));
+    padding-right: calc(var(--pad) + var(--safe-right));
+    padding-bottom: calc(32px + var(--safe-bottom));
+  }
+
+  .studio-panel {
+    padding-top: var(--safe-top);
+    padding-bottom: var(--safe-bottom);
+  }
+
+  .modal-box {
+    margin-bottom: calc(12px + var(--safe-bottom));
+  }
+
+  .credit-mark {
+    display: inline-flex;
+  }
+
+  .topbar-right .clock {
+    display: none;
+  }
+
+  /* Le bouton d'installation iOS ne doit pas être confondu avec un réglage. */
+  .install-guide .install-num {
+    min-width: 34px;
+  }
+}
+
+@media (min-width: 721px) {
+  .player {
+    height: calc(var(--player-h) + var(--safe-bottom));
+    padding-bottom: var(--safe-bottom);
+  }
+  .shell {
+    height: calc(100% - var(--player-h) - var(--safe-bottom));
+  }
+  .view {
+    padding-bottom: calc(32px + var(--safe-bottom));
+  }
+}
+
+/* Mode application iOS : pas de sélection accidentelle, pas de menu contextuel. */
+html.native-app body {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+html.native-app input,
+html.native-app textarea {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* Écran d'accueil : un peu d'air sous la barre d'état. */
+html.standalone .topbar,
+html.native-app .topbar {
+  padding-top: calc(10px + var(--safe-top));
+}
+
+/* Safari iOS garde la barre d'outils : la hauteur dynamique évite un lecteur coupé. */
+@supports (height: 100dvh) {
+  .shell {
+    max-height: calc(100dvh - var(--player-h) - var(--safe-bottom));
+  }
+}
