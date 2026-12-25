@@ -57,6 +57,8 @@ const nativeBridge = window.FLX_PLAYER_BRIDGE || window.FlxNative || null;
 const nativePlayer =
   !!window.FLX_PLAYER_BRIDGE || (!!nativeBridge && !(window.Hls && window.Hls.isSupported()));
 let nativeActive = nativePlayer;
+// PWA hébergée : aucun serveur /api/state, l'état reste dans localStorage.
+const pwaShell = !isNative && !window.FLX_NATIVE_APP && !!window.FLX_API_BASE;
 
 const audio = new Audio();
 audio.preload = "auto";
@@ -147,7 +149,7 @@ function snapshot() {
 // copie immédiate pour l'Android et pour les fermetures brutales.
 let serverPushTimer = 0;
 function pushServerState(payload) {
-  if (isNative) return; // Android n'a pas de serveur /api local.
+  if (isNative || pwaShell) return; // ni Android ni la PWA n'ont de serveur /api local.
   clearTimeout(serverPushTimer);
   serverPushTimer = setTimeout(() => {
     try {
@@ -180,6 +182,7 @@ function saveSoon() {
 
 async function loadPersisted() {
   load();
+  if (pwaShell) return false;
   try {
     const r = await fetch("/api/state", { cache: "no-store" });
     if (!r.ok) return false;
@@ -3727,7 +3730,7 @@ async function boot() {
 
 window.addEventListener("beforeunload", () => {
   save();
-  if (isNative) return;
+  if (isNative || pwaShell) return;
   try {
     // sendBeacon plafonne à 64 Ko : au-delà, le PUT différé de save() fait foi.
     const payload = snapshot();
